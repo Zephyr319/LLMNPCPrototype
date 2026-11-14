@@ -61,6 +61,24 @@ enum class ENPCAutonomyPlanStatus : uint8
 	Suspended
 };
 
+UENUM(BlueprintType)
+enum class ENPCPlanGate : uint8
+{
+	Invalid,
+	Blocked,
+	StepsBroken,
+	Ready
+};
+
+UENUM(BlueprintType)
+enum class ENPCPlanOutcome : uint8
+{
+	Resume,
+	KeepSuspended,
+	Abandon,
+	Replan
+};
+
 USTRUCT(BlueprintType)
 struct FNPCAutonomyMotiveState
 {
@@ -107,6 +125,64 @@ struct FNPCAutonomyPlan
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy")
 	ENPCAutonomyPlanStatus Status = ENPCAutonomyPlanStatus::None;
+};
+
+USTRUCT(BlueprintType)
+struct FNPCSuspendedPlan
+{
+	GENERATED_BODY()
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	int32 PlanID = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	FNPCAutonomyPlan Plan;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	FString InterruptionReason;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	double SuspendedAtWorldTime = -1.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	FString UnfinishedWaterPlantID;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	double UnfinishedWaterSinceWorldTime = -1.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	bool bReleased = false;
+
+	// Successful resumes only: counted after the resumed step really started.
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	int32 ResumeCount = 0;
+
+	// Every time the plan was brought back to the foreground, whether or not its step then started.
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	int32 ResumeAttemptCount = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	int32 ResumeFailureCount = 0;
+
+	// After a failed resume the plan does not compete again before this world time (-1 = no cooldown).
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	double RetryNotBeforeWorldTime = -1.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	ENPCPlanGate LastGate = ENPCPlanGate::Blocked;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	FString LastGateReason;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	float LastConcernScore = 0.0f;
+
+	// Breakdown produced by the same computation as LastConcernScore.
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	FString LastConcernBreakdown;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	ENPCPlanOutcome LastOutcome = ENPCPlanOutcome::KeepSuspended;
 };
 
 USTRUCT(BlueprintType)

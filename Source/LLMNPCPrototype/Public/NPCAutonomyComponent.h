@@ -86,6 +86,51 @@ struct FNPCConcern
 	bool bUnfinished = false;
 };
 
+struct FNPCSuspendedPlanPanelData
+{
+	int32 PlanID = 0;
+	FString Goal;
+	FString CurrentStep;
+	FString InterruptionReason;
+	ENPCPlanGate Gate = ENPCPlanGate::Blocked;
+	FString GateReason;
+	float ConcernScore = 0.0f;
+	FString ConcernBreakdown;
+	ENPCPlanOutcome LastOutcome = ENPCPlanOutcome::KeepSuspended;
+	bool bReleased = false;
+	int32 ResumeCount = 0;
+	int32 ResumeFailureCount = 0;
+	float RetrySecondsRemaining = 0.0f;
+	bool bInjectedByExperiment = false;
+};
+
+// One pool entry as judged by the local resolver. Produced by ComputePlanPoolLocalDecision (read-only).
+struct FNPCPlanPoolCandidateResult
+{
+	int32 PlanID = 0;
+	FString Goal;
+	FString CurrentStep;
+	ENPCPlanGate Gate = ENPCPlanGate::Blocked;
+	FString GateReason;
+	float Score = 0.0f;
+	FString ScoreBreakdown;
+	ENPCPlanOutcome Recommendation = ENPCPlanOutcome::KeepSuspended;
+	FString RecommendationReason;
+};
+
+// The local default decision for the whole pool. The same object is used for a dry-run and for execution.
+struct FNPCPlanPoolLocalDecision
+{
+	// 0 = nothing to resume.
+	int32 SelectedPlanID = 0;
+	// Best Ready plan that lost to a stronger rival concern (0 = none).
+	int32 OutcompetedPlanID = 0;
+	FString RivalId;
+	float RivalScore = 0.0f;
+	FString Recommendation;
+	TArray<FNPCPlanPoolCandidateResult> Candidates;
+};
+
 // Read-only view of the plan state for the hotkey UI panel (see UCafePlanPanelWidget).
 struct FNPCPlanPanelData
 {
@@ -109,7 +154,15 @@ struct FNPCPlanPanelData
 	float TriggerPressure = 0.0f;
 	FString LastFailureReason;
 	FString Condition;
+	int32 MaxSuspendedPlans = 0;
+	TArray<FNPCSuspendedPlanPanelData> SuspendedPlans;
 	TArray<FString> History;
+	// Plan-pool experiment (empty ScenarioId = none loaded).
+	FString ExperimentScenarioId;
+	int32 ExperimentSeed = 0;
+	bool bExperimentFrozen = false;
+	int32 ExperimentInjectedPlanCount = 0;
+	bool bExperimentExecuted = false;
 };
 
 UCLASS(ClassGroup = (Custom), meta = (BlueprintSpawnableComponent))
@@ -460,6 +513,21 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Runtime")
 	FNPCAutonomyPlan ActivePlan;
 
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Plan Pool")
+	TArray<FNPCSuspendedPlan> SuspendedPlans;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Plan Pool", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 MaxSuspendedPlans = 3;
+
+	// Fixed wait before a suspended plan whose resume failed to start may compete for resumption again.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Plan Pool", meta = (ClampMin = "0.0"))
+	float SuspendedPlanResumeRetrySeconds = 5.0f;
+
+	// How long the customer's own invitation to sit with them stays valid as consent, so that a sit_with_player
+	// step started within this time does not ask for permission again.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Seat", meta = (ClampMin = "0.0"))
+	float PlayerSeatConsentValidSeconds = 90.0f;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy|Memory")
 	FString LastAppraisedMemorySummary;
 
@@ -702,10 +770,7 @@ public:
 	bool bInferReleaseLocally = false;
 
 	// True while an interrupted plan is parked and waiting for the player to let her go (or for her own excuse).
-	bool IsSuspendedPlanWaitingForRelease() const
-	{
-		return ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended && !bSuspendedPlanReleased;
-	}
+	bool IsSuspendedPlanWaitingForRelease() const;
 
 	// Called by plants when moisture crosses a reminder line (60/40/20). Only marks the context as changed so
 	// the next planning round can see it; it never interrupts the current activity.
@@ -716,6 +781,31 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "NPC Autonomy|Seat")
 	bool RequestSitOppositePlayer();
+
+	// Structured consent signal from the dialogue layer: the customer asked her to sit with them. It is recorded
+	// even when the seat action cannot start right now, and is consumed when she actually takes the seat.
+	UFUNCTION(BlueprintCallable, Category = "NPC Autonomy|Seat")
+	void GrantPlayerSeatConsent(const FString& Source);
+
+	// --- Plan-pool experiment scenarios (research only; driven by Cafe.PlanPool.Scenario.* commands) ---
+	// Scenarios only construct inputs (pool records, plant moisture, cooldowns); gates, scores and the local
+	// resolver are the production functions. Implemented in NPCAutonomyPlanPoolExperiment.cpp.
+	void ListPlanPoolExperimentScenarios(TArray<FString>& OutLines) const;
+	bool LoadPlanPoolExperimentScenario(const FString& ScenarioId, int32 Seed, bool bSeedGiven, TArray<FString>& OutLines);
+	void ShowPlanPoolExperiment(TArray<FString>& OutLines) const;
+	bool ResolvePlanPoolExperimentLocal(bool bExecute, TArray<FString>& OutLines);
+	bool ResetPlanPoolExperiment(TArray<FString>& OutLines);
+	bool IsPlanPoolExperimentFrozen() const { return bPlanPoolExperimentFrozen; }
+
+	// --- Research-only validation helpers (NPCAutonomyPlanPoolExperiment.cpp). They only construct inputs and
+	// then call the production paths; no scoring, gate, classification or resume rule is changed. ---
+	bool ArmValidationFailNextResumeStart(TArray<FString>& OutLines);
+	bool RunValidationInterruptFixture(const FString& Kind, TArray<FString>& OutLines);
+	bool ResetPlanPoolValidation(TArray<FString>& OutLines);
+	bool IsPlanPoolValidationFrozen() const { return bPlanPoolValidationFrozen; }
+	// Automated run of the whole validation sequence (Cafe.PlanPool.Validation.RunAll / AbortAuto).
+	bool StartPlanPoolValidationAuto(TArray<FString>& OutLines);
+	void AbortPlanPoolValidationAuto(const TCHAR* Reason);
 
 	UFUNCTION(BlueprintCallable, Category = "NPC Autonomy|Seat|Validation")
 	bool ForceSeatInvitationForValidation();
@@ -838,6 +928,11 @@ private:
 	bool bSeatInvitationAcceptedForStart;
 	bool bSeatedConversationPerformancePending;
 	bool bSeatedConversationExitWasInterrupted;
+	// True once she has really sat down and the seated session began (not merely approaching or asking).
+	bool bSeatedConversationSessionStarted = false;
+	// World time of the customer's latest invitation to sit with them (-1 = none).
+	double PlayerSeatConsentGrantedWorldTime = -1.0;
+	bool HasFreshPlayerSeatConsent() const;
 	int32 SeatedConversationOpeningAttempts;
 	FString PendingInteractiveActivityID;
 	FString PendingSeatInvitationSeatID;
@@ -908,9 +1003,106 @@ private:
 	double PlanSuspendedWorldTime = -1.0;
 	FString LastPlanStepFailureReason;
 	float ComputePlanConcern(FString* OutBreakdown) const;
-	FString GetPlanPlantID() const;
+	float ComputePlanConcern(
+		const FNPCAutonomyPlan& Plan,
+		double SuspendedAtWorldTime,
+		const FString& PlanUnfinishedWaterPlantID,
+		FString* OutBreakdown) const;
+	float ComputeSuspendedPlanConcern(const FNPCSuspendedPlan& SuspendedPlan, FString* OutBreakdown) const;
+	FString GetPlanPlantID(const FNPCAutonomyPlan& Plan, const FString& PlanUnfinishedWaterPlantID) const;
 	bool ResolvePlanCompetition(FString& OutDropReason) const;
 	FString GetActivityUnavailableReason(const FNPCAutonomyActivityDefinition& Activity) const;
+	// bEmitLog = false for read-only callers (P panel, snapshot, prompt context): they must not write diagnostics.
+	ENPCPlanGate EvaluateSuspendedPlanGate(
+		const FNPCSuspendedPlan& SuspendedPlan,
+		FString& OutReason,
+		bool bEmitLog = true) const;
+	// Stores score and breakdown from one computation on the plan record.
+	void RefreshSuspendedPlanScore(FNPCSuspendedPlan& SuspendedPlan) const;
+	void GetRemainingPlanStepCategories(
+		const FNPCAutonomyPlan& Plan,
+		bool& bOutHasTask,
+		bool& bOutHasPreference) const;
+	void ReturnPlanToPoolAfterResumeFailure(FNPCSuspendedPlan FailedPlan, const FString& FailureReason);
+	bool TryResumeBestSuspendedPlan();
+	// Shared local resolver: ComputePlanPoolLocalDecision is read-only (used by the resume path and by the
+	// experiment dry-run); ApplyPlanPoolLocalDecision executes one computed decision through the production path.
+	void ComputePlanPoolLocalDecision(FNPCPlanPoolLocalDecision& OutDecision) const;
+	bool ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDecision& Decision);
+	int32 FindSuspendedPlanIndexByID(int32 PlanID) const;
+
+	// --- Plan-pool experiment state (not a second world-state table: only bookkeeping of what was injected and
+	// what to restore) ---
+	bool bPlanPoolExperimentFrozen = false;
+	bool bPlanPoolExperimentExecuted = false;
+	FString PlanPoolExperimentScenarioId;
+	FString PlanPoolExperimentScenarioVersion;
+	FString PlanPoolExperimentContextNote;
+	int32 PlanPoolExperimentSeed = 0;
+	double PlanPoolExperimentLoadedWorldTime = -1.0;
+	TSet<int32> PlanPoolExperimentInjectedPlanIDs;
+	TArray<int32> PlanPoolExperimentCandidateOrder;
+	TArray<TPair<FString, float>> PlanPoolExperimentPlantRestore;
+	TMap<FString, double> PlanPoolExperimentCooldownRestore;
+	TArray<FString> PlanPoolExperimentClearedCooldownIDs;
+	float PlanPoolExperimentSavedDecayScale = 1.0f;
+	bool bPlanPoolExperimentChangedDecayScale = false;
+	void RestorePlanPoolExperimentWorldChanges(TArray<FString>& OutLines);
+	void ClearPlanPoolExperimentState();
+
+	// One-shot validation flag: the next resume start of an injected plan fails once, inside
+	// TryStartCurrentPlanStep, so the failure travels the real ReturnPlanToPoolAfterResumeFailure path.
+	// Cleared on consumption, Scenario.Reset, Validation.Reset and EndPlay.
+	bool bValidationFailNextResumeStart = false;
+	// Set by Validation.InterruptFixture: pool stays exactly as the fixture left it (no auto resume, no new
+	// planning) until Validation.Reset.
+	bool bPlanPoolValidationFrozen = false;
+	TSet<int32> PlanPoolValidationPlanIDs;
+	int32 PlanPoolValidationSerial = 0;
+	void ClearPlanPoolValidationState(const TCHAR* Reason);
+	FTimerHandle PlanPoolValidationAutoTimer;
+	bool bPlanPoolValidationAutoRunning = false;
+	int32 PlanPoolValidationAutoStage = 0;
+	double PlanPoolValidationAutoStageStart = 0.0;
+	double PlanPoolValidationAutoWake = 0.0;
+	TArray<FString> PlanPoolValidationAutoResults;
+	bool bPlanPoolValidationAutoFailed = false;
+	void TickPlanPoolValidationAuto();
+	void GetPlanPoolValidationIdleBlockers(bool bNeedServiceAllowed, TArray<FString>& OutBlockers) const;
+	void RecordPlanPoolValidationEvent(const TCHAR* EventType, const FString& Detail) const;
+	void AppendPlanPoolDecisionLines(
+		const FNPCPlanPoolLocalDecision& Decision,
+		const TCHAR* Mode,
+		double ComputeMilliseconds,
+		TArray<FString>& OutLines) const;
+	void RecordPlanPoolExperimentEvent(
+		const TCHAR* EventType,
+		const FNPCPlanPoolLocalDecision* Decision,
+		const FString& Mode,
+		const FString& Result,
+		double ComputeMilliseconds) const;
+	void RestoreSuspendedPlan(int32 PlanIndex, const TCHAR* SelectionReason = TEXT("local_highest_ready"));
+	void AbandonSuspendedPlan(int32 PlanIndex, const FString& Reason);
+	void EnforceSuspendedPlanCapacity();
+	bool HasRemainingTaskStep(const FNPCAutonomyPlan& Plan) const;
+	bool ShouldPersistActivePlan(const FString& InterruptionReason) const;
+	void ResetActivePlanAfterPooling();
+	void RecordSuspendedPlanEvent(
+		const TCHAR* EventType,
+		const FNPCSuspendedPlan& SuspendedPlan,
+		const FString& Reason,
+		ENPCPlanGate Gate,
+		float Score,
+		const FString& ScoreBreakdown) const;
+	static FString GetPlanGateName(ENPCPlanGate Gate);
+	static FString GetPlanOutcomeName(ENPCPlanOutcome Outcome);
+	bool HasReleasedSuspendedPlan() const;
+	int32 ActivePlanID = 0;
+	int32 ActivePlanResumeCount = 0;
+	int32 ActivePlanResumeAttemptCount = 0;
+	int32 ActivePlanResumeFailureCount = 0;
+	int32 NextSuspendedPlanID = 1;
+	bool bActivePlanPendingResumeStart = false;
 
 	// --- Suspended plan release during WaitingForOrder ---
 	bool ReleaseSuspendedPlan(const TCHAR* Source, float ResumeDelaySeconds);
@@ -919,7 +1111,6 @@ private:
 	void SpeakAutonomyLine(const FString& Line) const;
 	void SpeakAutonomyIntent(const FString& Intent, const FString& FallbackLine, double SilenceSeconds);
 
-	bool bSuspendedPlanReleased = false;
 	bool bOrderWaitActive = false;
 	bool bOrderWaitNudgeSpoken = false;
 	double OrderWaitStartWorldTime = -1.0;
@@ -935,6 +1126,7 @@ private:
 	void HandleWateringProgressTick();
 	bool IsMaidNearPlant(const AWaterablePlantActor& Plant) const;
 	bool ValidateWaterStepForResume(FString& OutReason) const;
+	bool ValidateWaterStepForResume(const FString& PlantID, FString& OutReason, bool bEmitLog = true) const;
 	void AppendPlantsToDecisionContext(const TSharedPtr<FJsonObject>& Root) const;
 
 	TWeakObjectPtr<AWaterablePlantActor> BoundWaterPlant;

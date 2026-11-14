@@ -4,13 +4,247 @@ Updated: 2026-11-14 JST
 
 ## Status
 
-Canonical state-source integration: build passed and two PIE runs (2026-11-14) satisfy the canonical-state
-acceptance criteria. The P plan-panel flicker fix is built and confirmed by the user. The 7b move fix is built
-but its exact scenario (invitation after she approaches the seat) was not reproduced. A new failure was found:
-spoken replies promise an action that local code then rejects (see "Failure: reply/execution mismatch").
-That failure belongs to the coordination work of D-009 rather than a separate patch.
+D-009 first slice (suspended-plan pool) was built and run in PIE once (2026-11-14, research log
+`npc_agent_20261113_185521_4af52770.jsonl`). The six problems found there are fixed in code on 2026-11-14 by Claude.
+The user built `LLMNPCPrototypeEditor Win64 Development` successfully on 2026-11-14. A later natural-play run
+partially exercised the fix: three checks passed, two adjacent paths passed without reaching the exact target
+branch, and three checks were not triggered (see Natural-Play Regression Run 3 below). Do not treat the full
+stabilization matrix as verified yet.
+LLM arbitration and reply/execution consistency remain later stages. A plan-pool scenario injector was added
+afterwards; it was built and its PIE run passed (see below). The forced-resume-failure and plan-category validation
+helpers were then built and passed all six automated PIE checks with none skipped (see below).
+
+## Validation Helpers: Forced Resume Failure + Plan-Category Fixture (2026-11-14, Claude; built by user; PIE verified)
+
+Research-only. They only construct inputs and call the production paths; scoring, hard gates, plan classification
+(`ShouldPersistActivePlan`) and resume logic are unchanged. Files: `NPCAutonomyComponent.h/.cpp`,
+`NPCAutonomyPlanPoolExperiment.cpp`, `CafeExperimentCommands.cpp`.
+
+### Implemented and built
+
+- Scenario `resume_failure_single`: one Ready medium plan, `check_supplies` (preference), plants fixed at 98, no seat
+  or service dependency. Loaded/rolled back by the existing injector.
+- `Cafe.PlanPool.Validation.FailNextResumeStart`: allowed only while `resume_failure_single` is loaded and not already
+  armed. Sets `bValidationFailNextResumeStart`. In `TryStartCurrentPlanStep`, only when `bIsResume`, the flag is set
+  and the active plan is an injected plan, after the activity/availability checks and before `StartActivity`, it
+  consumes the flag, sets `LastPlanStepFailureReason = forced_validation_resume_start_failure` and returns false.
+  The failure then goes through the unchanged `ApplyPlanPoolLocalDecision -> RestoreSuspendedPlan ->
+  TryStartCurrentPlanStep(true) -> ReturnPlanToPoolAfterResumeFailure`. No count or log is faked.
+- `Cafe.PlanPool.Validation.InterruptFixture <leisure|preference|task>`: preconditions = autonomy on, idle, no
+  ActivePlan, empty pool, no scenario loaded, no pending decision/appraisal/embodied response/seat invitation/running
+  queue. Builds a temporary `medium` ActivePlan (ids 9501+) and calls the real
+  `SuspendOrDiscardPlan("validation_fixture_interrupt")`. Steps: leisure = `phone_at_counter, daydream_at_counter`;
+  preference = `check_supplies, inspect_cafe_placeholder`; task = `water_flower` (no plant bound). Each step must
+  exist and have the claimed category at runtime, otherwise the command is rejected (activity ids are the ones seen
+  in earlier PIE logs; categories are checked in code, not assumed).
+- `Cafe.PlanPool.Validation.Reset`: removes only plans whose ids the fixture created; refused (nothing changed) if the
+  pool holds any plan that is neither a validation nor an injected-scenario plan; clears the one-shot flag and the
+  validation freeze.
+- Logging: `[PlanPoolValidation]` (flag armed / consumed / cleared, fixture start / rejected, reset) plus research
+  events `plan_pool_validation_fail_armed|fail_consumed|flag_cleared|fixture_run|fixture_rejected|reset`.
+
+### Leak protection
+
+- The flag is one-shot (cleared when consumed) and only fires for plan ids in the injected-scenario set, so a real
+  plan can never be hit.
+- Cleared by: consumption, `Cafe.PlanPool.Scenario.Reset` (and load rollback, via `ClearPlanPoolExperimentState`),
+  `Cafe.PlanPool.Validation.Reset`, and `EndPlay` (`ClearPlanPoolValidationState`).
+- `InterruptFixture` freezes automatic pool resumption and new planning (same two guards as the scenario freeze:
+  `bPlanPoolValidationFrozen`) so a pooled fixture plan is not resumed before you can read the result. The freeze is
+  lifted by `Validation.Reset` / `EndPlay`. Scenario load is rejected while validation state is active.
+- Side effect to know: the fixture increments `TotalPlanInterruptions` and writes the normal `plan_cleared` /
+  `plan_pool_suspended` research events (it uses the production path on purpose).
+
+### PIE commands (not yet run)
+
+Forced resume failure:
+
+```text
+Cafe.PlanPool.Scenario.Load resume_failure_single 1234
+Cafe.PlanPool.Validation.FailNextResumeStart
+Cafe.PlanPool.Scenario.Resolve local execute
+Cafe.PlanPool.Scenario.Show
+Cafe.PlanPool.Scenario.Resolve local execute        (within 5 s of the first execute)
+(wait more than 5 s)
+Cafe.PlanPool.Scenario.Resolve local execute
+Cafe.PlanPool.Scenario.Reset
+```
+
+Expected after the first execute: `[PlanPool] resume failed`, ResumeAttempt=1, ResumeFailure=1, ResumeCount=0, Gate
+Blocked, reason `resume_retry_cooldown`, retry_not_before about now+5 s, `[PlanPoolValidation]` armed + consumed lines.
+Within 5 s: plan not attempted again, counts unchanged, no activity. After 5 s: normal start, Attempt=2, Failure=1,
+ResumeCount=1.
+
+Plan categories (run each from an idle NPC, empty pool, no scenario loaded):
+
+```text
+Cafe.PlanPool.Validation.InterruptFixture leisure     -> [PlanPool] not kept, RemainingTask=0 RemainingPreference=0, pool 0/3
+Cafe.PlanPool.Validation.Reset
+Cafe.PlanPool.Validation.InterruptFixture preference  -> [PlanPool] suspended, pool 1/3
+Cafe.PlanPool.Validation.Reset
+Cafe.PlanPool.Validation.InterruptFixture task        -> [PlanPool] suspended, pool 1/3
+Cafe.PlanPool.Validation.Reset
+```
+
+### Automated run (2026-11-14, Claude; built by user; PIE run PASSED, 6/6 checks, none skipped)
+
+Added after the manual run missed the 5 s cooldown check (command timing) and the leisure fixture (NPC was in an
+ambient activity). `Cafe.PlanPool.Validation.RunAll` starts a 0.5 s timer-driven sequence that issues the same calls as
+the manual commands and then checks state: load `resume_failure_single` (seed 1234) -> arm flag -> execute (expect
+attempt/failure/resume 1/1/0, Blocked `resume_retry_cooldown`, ~5 s) -> execute again inside the cooldown (counts
+unchanged, no activity) -> execute after the cooldown (expect 2/1/1, `check_supplies` running) -> Scenario reset ->
+leisure / preference / task fixtures, each after a Validation.Reset. Each step waits for an idle NPC (max 240 s, then
+recorded as SKIPPED). Rejected up front if the pool, a scenario or validation state is not empty. Summary lines
+`[PlanPoolValidation] auto: ...` with PASS / FAIL / SKIPPED per check and an overall line; also a research event
+`plan_pool_validation_auto_finished`. `Cafe.PlanPool.Validation.AbortAuto` stops it and cleans up; EndPlay clears the
+timer. Do not interact with the cafe (no customer service, no dialogue) while it runs.
+
+Result (log 10:14 UTC / 19:14 JST): first execute 1/1/0 blocked `resume_retry_cooldown` retry_in=5.0s PASS; execute inside
+the cooldown attempt 1->1 failure 1->1, no activity PASS; execute after the cooldown 2/1/1 `check_supplies` PASS;
+leisure `not_kept` pool 0/3 PASS; preference `suspended` pool 1/3 PASS; task `suspended` pool 1/3 PASS; overall PASS.
+This closes the two items left open by the manual run below (cooldown refusal, leisure fixture).
+
+### PIE result (2026-11-14, log opened 10:04 UTC / 19:04 JST)
+
+Compiled by the user. Verified from `Saved/Logs/LLMNPCPrototype.log`:
+
+| Check | Result |
+|---|---|
+| Flag armed only with `resume_failure_single` loaded | PASS (`FailNextResumeStart armed`) |
+| First execute fails through the real path | PASS: `resume selected` -> `restored to foreground` -> `forced resume start failure consumed` -> `[PlanPool] resume failed ... resume_start_failed:forced_validation_resume_start_failure gate=blocked gate_reason=resume_retry_cooldown resume_attempt=1 resume_failure_count=1 retry_not_before=30.0 (in 5.0s)` |
+| Flag consumed once, normal behaviour afterwards | PASS: second execute (25 s later) started `check_supplies` normally, `ResumeAttempt=2 ResumeFailureCount=1 ResumeCount=1` |
+| Re-execute inside the 5 s cooldown is refused, counts unchanged | **NOT TESTED**: the next command after the failure ran 9 s later (Show), already past the cooldown |
+| `InterruptFixture preference` | PASS: `[PlanPool] suspended`, pool 1/3, ActivePlan cleared |
+| `InterruptFixture task` | PASS: `[PlanPool] suspended` (score 60 = 45 + task 15), pool 1/3 |
+| `Validation.Reset` | PASS: removed 1 validation plan, unfrozen; reset with nothing active prints "no validation state to clear" |
+| `InterruptFixture leisure` | **NOT TESTED**: correctly rejected (`activity_running:phone_at_counter; action_queue_running`) because the NPC was playing the ambient phone activity; the precondition check worked, the leisure result is still open |
+| `Scenario.Reset` after execute | PASS (restores plants and decay scale; injected plan was already running, so removed=0) |
+
+The two items missed in this earlier manual run were both covered by the later automated run above.
+
+## Plan-Pool Scenario Injector (2026-11-14, Claude; built by user, PIE run passed)
+
+Research-only tool to build fixed multi-plan pools on demand, so the local resolver (and later LLM / hybrid) can
+be compared on identical inputs. The pool stabilization fix below is still only built, not PIE-verified.
+
+Files: new `Private/NPCAutonomyPlanPoolExperiment.cpp`; `NPCAutonomyComponent.h/.cpp`,
+`CafeExperimentCommands.cpp`, `CafePlanPanelWidget.cpp`.
+
+- Shared resolver: `TryResumeBestSuspendedPlan` was split into the read-only `ComputePlanPoolLocalDecision`
+  (gate + score + breakdown + local recommendation per plan, `FNPCPlanPoolLocalDecision`) and
+  `ApplyPlanPoolLocalDecision` (stores results, abandons Invalid, resumes through the existing restore / start /
+  retry-cooldown path). Production resume, dry-run and execute all use these two functions; no formula was copied.
+- Scenarios are built-in C++ fixtures (`v1`): `clear_winner`, `near_tie`, `invalid_target`, `steps_broken`,
+  `semantic_conflict`. Activity ids come from the runtime library seen in PIE logs (`water_flower`,
+  `check_supplies`, `inspect_cafe_placeholder`, `review_shift_notes`, `organize_counter_placeholder`,
+  `sit_with_player`); plants `Plant_01..03`. Missing objects reject the load with a list.
+- Load preconditions: autonomy enabled, no activity / planning / appraisal / embodied response / seat invitation /
+  running action queue, service state allows autonomy, no foreground plan, empty pool. Otherwise rejected with
+  reasons; real state is never cleared.
+- Load sets plant moisture through `AWaterablePlantActor::SetWaterNeed` (non-meaningful change), clears cooldowns of
+  the scenario activities, sets `Cafe.Plant.DecayScale` to 0, injects records with ids `9000 + slot`, then checks the
+  production gates against each fixture's expected gate. A mismatch rolls everything back (e.g. `steps_broken`
+  needs the customer in the cafe and standing).
+- Seed only shuffles the order records enter the pool (default seed 1).
+- Freeze (while loaded): `EvaluateAutonomyNow` skips automatic pool resumption, new planning requests, recall and
+  ambient activities. A foreground plan still runs its steps (service cleanup, or the plan an execute resumed).
+- `Resolve local dryrun` only calls the const resolver: no plan moves, no counters or cooldowns change, no activity
+  starts. `Resolve local execute` applies the same decision object. `llm` / `hybrid` print `Not implemented`.
+- `Reset` removes only injected ids, restores plant moisture, cooldowns and the decay scale, and unfreezes. After an
+  execute it notes that a formal trial should reload the scenario or restart PIE. `EndPlay` always restores the
+  decay-scale variable.
+- Logs: `[PlanPoolExperiment]` lines (printed only when a command runs) with scenario, version, seed, candidate
+  order, gate + reason, score + breakdown, recommendation, mode, result, elapsed since load, compute ms. Research
+  events: `plan_pool_experiment_loaded|load_rejected|resolved|reset`.
+- P panel: `Experiment / Seed / Frozen / Injected Plans` line and `[实验]` marks on injected rows (read-only).
+
+PIE result (2026-11-14, log opened 18:19 JST, research log `npc_agent_20261114_092022_cc864665.jsonl`):
+
+| Check | Result |
+| --- | --- |
+| List / Load / Show / Reset for all five scenarios | Pass; every load reached its expected gates |
+| clear_winner | #9001 watering 99.3 vs 40.6 / 17.4 -> resume #9001; execute started `water_flower` on Plant_01 |
+| near_tie | 40.1 / 39.2 / 38.3 -> resume freshest; ordering stable across dry-runs |
+| invalid_target | #9001 `invalid(target_no_longer_needs_water)`; execute abandoned it and started `check_supplies` |
+| steps_broken | sit plan `steps_broken(no_seat_opposite_player_or_not_served)`, kept; other plan recommended |
+| semantic_conflict | context utterance shown and logged; local recommends watering 92.6 vs 43.0 |
+| Dry-run side effects | none: no activity start, no plan move, counters unchanged between repeated dry-runs |
+| Freeze | no activity, planning or ambient start inside any loaded window; ambient resumed after Reset |
+| `Resolve llm` | `Not implemented` |
+| Reset | removed only injected ids; restored plant moisture, cleared cooldowns and decay scale |
+| Resume statistics | `ResumeCount=1` only after the step started; `ResumeAttempt=1` |
+| P panel / log flood | panel open the whole run; one `[WaterResume]` line (the selected plan only) |
+| Research events | loaded 5, resolved 8, reset 5, gate_changed 5, selected 2, abandoned 1 |
+
+Observations: scores fall with time since load (clear_winner 99.3 -> 83.3 after 102 s; all plans decay together
+so ordering held), so formal trials should resolve right after loading. On execute every injected plan logs a
+`gate changed` line because injected records start as `blocked(experiment_injected)`; harmless noise. The
+pool-stabilization fix was exercised only through these paths; its eight natural-play checks are still pending.
+
+PIE commands (in order, NPC idle, customer present and standing for `steps_broken`):
+
+```text
+Cafe.PlanPool.Scenario.List
+Cafe.PlanPool.Scenario.Load clear_winner 1234
+Cafe.PlanPool.Scenario.Show
+Cafe.PlanPool.Scenario.Resolve local dryrun
+Cafe.PlanPool.Scenario.Resolve local dryrun        (same output as above except elapsed/compute time)
+Cafe.PlanPool.Scenario.Resolve llm                 (expect: Not implemented)
+Cafe.PlanPool.Scenario.Resolve local execute
+Cafe.PlanPool.Scenario.Reset
+Cafe.PlanPool.Scenario.Load near_tie 1234      -> dryrun -> Reset
+Cafe.PlanPool.Scenario.Load invalid_target 1234 -> dryrun -> execute -> Reset
+Cafe.PlanPool.Scenario.Load steps_broken 1234   -> dryrun -> Reset
+Cafe.PlanPool.Scenario.Load semantic_conflict 1234 -> Show -> dryrun -> Reset
+```
+
+## Pool Stabilization Fix (2026-11-14, built; not yet PIE-verified)
+
+Files: `NPCAutonomyComponent.h/.cpp`, `NPCAutonomyTypes.h`, `CafePlanPanelWidget.cpp`, `LLMClient.cpp`.
+
+| # | Problem in PIE | Root cause | Fix |
+| --- | --- | --- | --- |
+| 1 | After the player left a real seated conversation, plan #3 stayed parked on `sit_with_player` and became `steps_broken: no_seat_opposite_player_or_not_served` | The graceful seat-leave path called `SuspendOrDiscardPlan` and treated the exit as interrupted. The tick check then re-fired `InterruptAutonomy("player_left_social_seat")` during the stand-up, ending it through the hard path | If the session had really started (`bSeatedConversationSessionStarted`) and the reason is `player_left_social_seat`, the plan is not parked; the exit is non-interrupted, `CompleteSeatedConversationExit` applies success and `FinishActivity` advances the plan. The tick no longer re-interrupts during `SocialSeatExiting`. If the stand-up itself is cut, the step is still counted as completed. Approach / consent / entry failures and forced interruptions are unchanged |
+| 2 | Player said 来陪我坐下聊聊天吧, she agreed, plan #3 resumed and asked for permission again | The model returned decision `sit_opposite_player` with no action (player not yet seated), so nothing reached the seat module; the resumed `sit_with_player` step always started the invitation flow | `ULLMClient` records a structured consent (`GrantPlayerSeatConsent("strategy_decision")`) whenever the decision is `sit_opposite_player`; `RequestSitOppositePlayer` also records it. `StartActivity(sit_with_player)` skips the question when consent is fresh (90 s) and consumes it on seating. A pooled plan waiting on `sit_with_player` is restored and run by the customer's invitation. `FinishActivity` no longer advances a plan whose current step is a different activity |
+| 3 | `medium` leisure plans entered the pool | `ShouldPersistActivePlan` trusted the LLM commitment label | Category rule via `GetRemainingPlanStepCategories` (see D009_DESIGN §3). Non-kept plans log `[PlanPool] not kept` |
+| 4 | Failed resume could retry every ~2 s; `ResumeCount` grew before the step started | No per-plan cooldown; counters incremented in `RestoreSuspendedPlan` / before `StartActivity` | Failed attempt returns the original record via `ReturnPlanToPoolAfterResumeFailure`: `ResumeFailureCount + 1`, Gate Blocked `resume_retry_cooldown`, `RetryNotBeforeWorldTime = now + SuspendedPlanResumeRetrySeconds` (5 s). `ResumeCount`, `TotalPlansResumed` and `plan_resumed` only after `StartActivity` succeeds; attempts counted in `ResumeAttemptCount` |
+| 5 | 360 `[WaterResume]` lines | P panel (0.2 s) and the 2 s pool scan called the logging validator | `EvaluateSuspendedPlanGate` / `ValidateWaterStepForResume` take `bEmitLog`; panel, prompt context and the scan are silent. Diagnostics are written once for the plan actually selected (`[PlanPool] resume selected`) and on gate changes |
+| 6 | `score=60.5` with `breakdown=base45 + task15 + water16` | Score computed before the plan entered the pool, breakdown recomputed inside the event writer after (the unfinished-watering bonus depends on the pool) | `RefreshSuspendedPlanScore` stores score and breakdown from one computation; `RecordSuspendedPlanEvent` takes both as arguments and never recomputes. Suspend, gate change, capacity eviction, selection, keep and abandon all follow this |
+
+Activity categories as reported in the latest log context: task = `water_flower`, `inspect_table_area`,
+`tidy_table_area`, `collect_tableware`; preference = `check_supplies`, `inspect_cafe_placeholder`,
+`sit_with_player`; leisure = `phone_at_counter`, `doze_at_counter`, `daydream_at_counter`,
+`straighten_uniform_placeholder`, `rest_on_sofa`. Others (e.g. `organize_counter_placeholder`) were not in that
+context and should be checked in the action-set asset, because the category now decides pool membership.
+
+New log keys: `[PlanPool] suspended|not kept|gate changed|resume selected|resume failed|restored|abandoned`,
+`[AutonomyPlan] resumed`, `[NPCSeatInvitation] customer invitation recorded as consent`,
+`[NPCSeatInvitation] permission question skipped`, `[NPCSeat] stand-up interrupted after a normal ending`,
+`[AutonomyPlan] finished activity is not the current plan step`. Research events add `seat_consent_granted`,
+`seat_consent_reused`, `plan_pool_resume_failed`, and `resume_attempt`, `resume_failure_count`, `retry_not_before`
+fields on pool events.
+
+Residual risks: a plan parked on `sit_with_player` by a forced interruption still becomes StepsBroken if the player
+stays standing (only the normal-ending case was in scope); consent from a standing player's request remains valid
+for 90 s and lets a later seat step skip the question; resume-failure fault injection has no dedicated command yet.
 
 ## Completed in the Latest Change
+
+- Replaced the single suspended-plan slot with a three-entry `SuspendedPlans` pool while keeping `ActivePlan` as
+  the foreground plan for Blueprint compatibility.
+- Moved unfinished watering target/time, player release state, suspension time, resume count, Gate, score, and
+  outcome onto each suspended-plan record.
+- Added Invalid / Blocked / StepsBroken / Ready local feasibility gates. Only Invalid is abandoned immediately.
+- Added a temporary pre-LLM resolver: select the highest Ready plan using the existing concern formula and rival
+  margin; unselected low-score plans remain suspended rather than being deleted.
+- Explicit cleanup and a newly accepted LLM plan now park an existing persistent foreground plan instead of
+  overwriting it. Pure low-commitment leisure behavior remains nonpersistent.
+- Added structured pool lifecycle events and P-panel rows for plan id, goal, Gate, score, outcome, release state,
+  current step, interruption reason, and Gate reason.
+- Exposed suspended-plan summaries to the world snapshot and dialogue/planning contexts.
+- Full C++/UHT build passed on 2026-11-14.
+
+## Previous Canonical-State Change
 
 - Added canonical service phases independent of player posture and location.
 - Added player service presence, physical pose, zone, table-area membership, and activity to the world snapshot.
@@ -137,12 +371,34 @@ seated-conversation flows ran.
   result), not as a separate patch. Open item: find why `RequestSitOppositePlayer` returned `Started=false` at
   17:52:49 (no reason logged).
 
+## Natural-Play Regression Run 3 (2026-11-14, partial coverage)
+
+Log: `Saved/Logs/LLMNPCPrototype.log`, PIE session opened 09:31 UTC; research log
+`npc_agent_20261114_093156_8bd6a356.jsonl`. The P panel was left open. VOICEVOX / local STT / emotion-server
+connection errors are unrelated.
+
+| Check | Result |
+| --- | --- |
+| 1. Watering interrupted -> cleanup -> resume same plant | **Pass.** Plan #2 parked on `water_flower` for `Plant_02`; after the three-step table cleanup completed it resumed `Plant_02` (`ResumeAttempt=1`, `ResumeCount=1`) and completed the plan |
+| 2. Fill the parked plan's plant -> abandon only that plan | **Not covered.** The parked target was `Plant_02`, but the player watered `Plant_01` after plan #2 had already resumed. No natural `target_no_longer_needs_water` abandonment occurred in this session |
+| 3. Customer invitation reuses consent without a second question | **Partial.** The customer invited her while standing, sat before the reply returned, and she sat after one agreement with no visible second question. `seat_consent_granted` was recorded, but neither `seat_consent_reused` nor `permission question skipped` occurred, so the pooled-plan consent-reuse branch was not exercised |
+| 4. Player stands during a seated conversation -> normal completion | **Partial.** The spoken request `你先去忙吧` produced `player_released_npc`; exit completed with `Interrupted=false`, `ExitSuccess=true`, and no new sit plan. The movement-key / `player_left_social_seat` branch was not exercised |
+| 5. Resume start failure -> five-second retry cooldown | **Not covered.** No `plan_pool_resume_failed` event or `[PlanPool] resume failed` line occurred; `ResumeFailureCount` stayed zero |
+| 6. Interrupt medium leisure -> not kept | **Not covered.** `phone_at_counter` finished before the first relevant interruption. The only `not kept` line was an `end_play` interruption of a preference plan, which is not this case |
+| 7. Interrupt a preference or task-bearing plan -> suspended | **Pass.** Preference plan #1 was parked on service/player/embodied interruption; task-bearing plan #2 was parked with its `Plant_02` binding |
+| 8. P panel open -> no repeated WaterResume diagnostics | **Pass.** One natural `[WaterResume]` line appeared for the one selected watering resume; no panel-driven flood occurred |
+
+No plan-pool crash, corrupt record, incorrect target restoration, or score/breakdown mismatch was found. Plan #1
+remaining ready in the pool after its score decayed below 30 is the current pre-LLM behavior, not a new regression.
+
 ## Next Action
 
-1. Commit a stable snapshot to Git before D-009 work (last commit 2026-11-07).
-2. Start D-009 implementation (`Docs/DECISIONS.md`), including the reply/execution mismatch above.
-3. Opportunistic retest: when she approaches a seat and invites herself, answer 请坐 and check for
-   `[NPCMove] already at target` and a successful sit (7b invitation path).
+1. The user chose to defer the three remaining exact natural-play branches: same-plant invalidation, pooled-seat
+   consent reuse, and movement-key seated exit. They remain residual risks and are not recorded as passed, but no
+   longer block the next stage.
+2. The built and PIE-tested plan-pool / experiment-tool baseline has been committed before LLM arbitration.
+3. Begin D-009 LLM arbitration with a dry-run path first; keep local feasibility gates authoritative and retain the
+   current local decision as fallback. Do not enable LLM execution until its output validation and logs pass PIE.
 
 ## Acceptance Criteria
 
@@ -150,6 +406,13 @@ seated-conversation flows ran.
 - Table-area membership never changes physical pose.
 - Service phase does not regress to reception merely because the player stands up.
 - Existing reception, order, delivery, cleanup, and seated-conversation flows still work.
+- Persistent plans are not overwritten by explicit cleanup or a later plan.
+- A resumed watering plan keeps its original plant target; a completed or missing target invalidates only its
+  owning plan.
+- Pool capacity stays at three, pure leisure interruptions do not fill it, and every suspend/select/abandon event
+  appears in the research log and P panel.
+- A normally ended seated conversation completes `sit_with_player`; a failed resume waits the retry interval and is
+  not counted as a resume; logged scores always match their breakdown.
 - Any failure is recorded with the exact input, visible result, and matching log excerpt before code changes resume.
 
 ## Do Not Change Yet

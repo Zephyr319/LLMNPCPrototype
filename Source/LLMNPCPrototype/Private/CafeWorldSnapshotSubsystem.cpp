@@ -312,7 +312,11 @@ FCafeWorldSnapshot UCafeWorldSnapshotSubsystem::CaptureSnapshot(ACafeServiceMana
 			NPC.bAppraisalPending = Autonomy->bAppraisalPending;
 			NPC.bAwaitingEmbodiedResponse = Autonomy->bAwaitingEmbodiedResponse;
 			NPC.bResumeAfterReply = Autonomy->bResumePausedActivityAfterReply;
-			NPC.Plan = Autonomy->ActivePlan;
+			NPC.Plan = Autonomy->ActivePlan.Status != ENPCAutonomyPlanStatus::None
+				? Autonomy->ActivePlan
+				: Autonomy->SuspendedPlans.IsEmpty()
+					? FNPCAutonomyPlan()
+					: Autonomy->SuspendedPlans.Last().Plan;
 			if (NPC.Plan.Steps.IsValidIndex(NPC.Plan.CurrentStepIndex))
 			{
 				NPC.CurrentPlanStep = NPC.Plan.Steps[NPC.Plan.CurrentStepIndex];

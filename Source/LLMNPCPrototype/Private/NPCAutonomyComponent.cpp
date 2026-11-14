@@ -452,6 +452,22 @@ void UNPCAutonomyComponent::BeginPlay()
 
 void UNPCAutonomyComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	// The plant decay console variable is process-wide; never leave it frozen after PIE ends.
+	if (bPlanPoolExperimentChangedDecayScale)
+	{
+		if (IConsoleVariable* DecayScale = IConsoleManager::Get().FindConsoleVariable(TEXT("Cafe.Plant.DecayScale")))
+		{
+			DecayScale->Set(PlanPoolExperimentSavedDecayScale, ECVF_SetByCode);
+		}
+		bPlanPoolExperimentChangedDecayScale = false;
+	}
+	// Validation flags must never leak out of a PIE session.
+	if (UWorld* ValidationWorld = GetWorld())
+	{
+		ValidationWorld->GetTimerManager().ClearTimer(PlanPoolValidationAutoTimer);
+	}
+	bPlanPoolValidationAutoRunning = false;
+	ClearPlanPoolValidationState(TEXT("end_play"));
 	bAutonomyEnabled = false;
 	InterruptAutonomy(TEXT("end_play"));
 	ReleaseWaterBinding(TEXT("end_play"), false);
@@ -521,6 +537,10 @@ void UNPCAutonomyComponent::SetAutonomyEnabled(bool bEnabled)
 	if (!bAutonomyEnabled)
 	{
 		InterruptAutonomy(TEXT("autonomy_disabled"));
+		for (int32 Index = SuspendedPlans.Num() - 1; Index >= 0; --Index)
+		{
+			AbandonSuspendedPlan(Index, TEXT("autonomy_disabled"));
+		}
 		return;
 	}
 
@@ -567,7 +587,11 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 		|| bSeatInvitationPending
 		|| (bActivityRunning
 			&& CurrentActivityID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase));
-	if (bSocialSeatFlowActive && FindAvailableSeatOppositePlayerID().IsEmpty())
+	// Once she is already standing up, the exit must be allowed to finish. Re-interrupting here used to cut the
+	// stand-up short on the next evaluation and take the hard-interrupt path for the same departure.
+	if (bSocialSeatFlowActive
+		&& RuntimePhase != ENPCAutonomyRuntimePhase::SocialSeatExiting
+		&& FindAvailableSeatOppositePlayerID().IsEmpty())
 	{
 		if (bActivityRunning)
 		{
@@ -590,29 +614,26 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 		return;
 	}
 
-	if (ActivePlan.Status == ENPCAutonomyPlanStatus::Active
-		|| ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended)
+	// Plan-pool experiment freeze: the injected pool must stay exactly as loaded until an explicit
+	// Cafe.PlanPool.Scenario.Resolve / Reset, so automatic resumption is skipped.
+	if (!bPlanPoolExperimentFrozen && !bPlanPoolValidationFrozen
+		&& ActivePlan.Status == ENPCAutonomyPlanStatus::None && !SuspendedPlans.IsEmpty())
 	{
-		const bool bWasSuspended = ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended;
-		if (bWasSuspended
-			&& ServiceManager
+		if (ServiceManager
 			&& ServiceManager->CurrentState == ECafeServiceState::WaitingForOrder
-			&& !bSuspendedPlanReleased)
+			&& IsSuspendedPlanWaitingForRelease())
 		{
-			// The customer is still choosing: the suspended plan stays parked until the player releases her
-			// or has been silent long enough for her to excuse herself.
 			UpdateOrderWaitSilence(CurrentTime, true);
 			return;
 		}
-		FString CompetitionDropReason;
-		if (bWasSuspended && bEnableConcernCompetition && ResolvePlanCompetition(CompetitionDropReason))
+		if (TryResumeBestSuspendedPlan())
 		{
-			// Faded or outcompeted: let the planner decide again with the concern list in front of it.
-			ClearActivePlan(FString::Printf(TEXT("competition:%s"), *CompetitionDropReason));
-			MarkMeaningfulContextChange(TEXT("plan_competition"));
+			return;
 		}
-		else
-		{
+	}
+
+	if (ActivePlan.Status == ENPCAutonomyPlanStatus::Active)
+	{
 		FString WaterStepInvalidReason;
 		const bool bCurrentStepIsWater = ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
 			&& ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd().Equals(
@@ -625,9 +646,9 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 				TEXT("[WaterResume] pre-resume validity check failed. Reason=%s Goal=%s Resume=%d"),
 				*WaterStepInvalidReason,
 				*ActivePlan.Goal,
-				bWasSuspended ? 1 : 0);
+				bActivePlanPendingResumeStart ? 1 : 0);
 		}
-		else if (TryStartCurrentPlanStep(bWasSuspended))
+		else if (TryStartCurrentPlanStep(bActivePlanPendingResumeStart))
 		{
 			return;
 		}
@@ -636,7 +657,6 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 			? FString::Printf(TEXT("plan_step_no_longer_available:%s"), *LastPlanStepFailureReason)
 			: FString::Printf(TEXT("water_step_invalid:%s"), *WaterStepInvalidReason));
 		MarkMeaningfulContextChange(TEXT("plan_invalid"));
-		}
 	}
 
 	if (ServiceManager
@@ -644,6 +664,14 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 		&& ActivePlan.Status == ENPCAutonomyPlanStatus::None)
 	{
 		UpdateOrderWaitSilence(CurrentTime, false);
+	}
+
+	// Plan-pool experiment freeze: no new planning request, memory recall or ambient activity. A foreground plan
+	// (for example a service cleanup the customer asked for, or the plan an experiment executed) still runs its
+	// steps above, so service flows are not stalled.
+	if (bPlanPoolExperimentFrozen || bPlanPoolValidationFrozen)
+	{
+		return;
 	}
 
 	FString Trigger;
@@ -756,9 +784,45 @@ bool UNPCAutonomyComponent::ForceSitOppositePlayerForValidation()
 	return RequestSitOppositePlayer();
 }
 
+void UNPCAutonomyComponent::GrantPlayerSeatConsent(const FString& Source)
+{
+	if (bActivityRunning && CurrentActivityID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase))
+	{
+		// She is already sitting down or seated with the customer; nothing to remember for later.
+		return;
+	}
+	const UWorld* World = GetWorld();
+	PlayerSeatConsentGrantedWorldTime = World ? World->GetTimeSeconds() : 0.0;
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("source"), Source);
+	Payload->SetNumberField(TEXT("valid_seconds"), PlayerSeatConsentValidSeconds);
+	RecordResearchEvent(TEXT("seat_consent_granted"), Payload);
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[NPCSeatInvitation] customer invitation recorded as consent. Source=%s ValidFor=%.0fs"),
+		*Source,
+		PlayerSeatConsentValidSeconds);
+}
+
+bool UNPCAutonomyComponent::HasFreshPlayerSeatConsent() const
+{
+	if (PlayerSeatConsentGrantedWorldTime < 0.0)
+	{
+		return false;
+	}
+	const UWorld* World = GetWorld();
+	return World
+		&& World->GetTimeSeconds() - PlayerSeatConsentGrantedWorldTime
+			<= static_cast<double>(FMath::Max(PlayerSeatConsentValidSeconds, 0.0f));
+}
+
 bool UNPCAutonomyComponent::RequestSitOppositePlayer()
 {
 	ResolveReferences();
+	// An explicit request is consent whether or not the seat can be taken right now: if this call cannot start
+	// the activity, a sit_with_player step started shortly afterwards must not ask again.
+	GrantPlayerSeatConsent(TEXT("explicit_sit_request"));
 	if (bSeatInvitationPending)
 	{
 		return ResolveSeatInvitation(true);
@@ -795,11 +859,56 @@ bool UNPCAutonomyComponent::RequestSitOppositePlayer()
 		return false;
 	}
 
+	// If a parked plan was about to do exactly this (she was on her way to ask when the customer invited her),
+	// run the seat as that plan's step. It then advances normally after the conversation instead of staying in
+	// the pool and asking to sit a second time.
+	bool bRestoredPooledSeatPlan = false;
+	if (ActivePlan.Status == ENPCAutonomyPlanStatus::None)
+	{
+		const int32 PooledSeatPlanIndex = SuspendedPlans.IndexOfByPredicate([](const FNPCSuspendedPlan& Pooled)
+		{
+			return Pooled.Plan.Steps.IsValidIndex(Pooled.Plan.CurrentStepIndex)
+				&& Pooled.Plan.Steps[Pooled.Plan.CurrentStepIndex].TrimStartAndEnd().Equals(
+					TEXT("sit_with_player"), ESearchCase::IgnoreCase);
+		});
+		if (PooledSeatPlanIndex != INDEX_NONE)
+		{
+			RestoreSuspendedPlan(PooledSeatPlanIndex, TEXT("customer_invited_sit"));
+			bRestoredPooledSeatPlan = true;
+		}
+	}
+
 	ForcedSeatID = SeatID;
 	bSeatInvitationAcceptedForStart = true;
 	const bool bStarted = StartActivity(*Activity, TEXT("player_requested_social_seat"), false);
 	bSeatInvitationAcceptedForStart = false;
 	ForcedSeatID.Reset();
+	if (bRestoredPooledSeatPlan)
+	{
+		if (bStarted)
+		{
+			bActivePlanPendingResumeStart = false;
+			++TotalPlansResumed;
+			++TotalPlanStepsStarted;
+			if (ActivePlan.Status == ENPCAutonomyPlanStatus::Active)
+			{
+				++ActivePlanResumeCount;
+			}
+			RecordPlanEvent(TEXT("plan_resumed"), TEXT("sit_with_player"));
+			UE_LOG(
+				LogTemp,
+				Log,
+				TEXT("[AutonomyPlan] resumed by the customer's invitation. Goal=%s PlanID=%d ResumeCount=%d"),
+				*ActivePlan.Goal,
+				ActivePlanID,
+				ActivePlanResumeCount);
+		}
+		else if (ActivePlan.Status != ENPCAutonomyPlanStatus::None)
+		{
+			// The seat could not be taken after all: park the plan again rather than leaving it in the foreground.
+			SuspendOrDiscardPlan(TEXT("sit_request_start_failed"));
+		}
+	}
 	UE_LOG(
 		LogTemp,
 		Log,
@@ -849,6 +958,7 @@ bool UNPCAutonomyComponent::ResolveSeatInvitation(bool bAccepted)
 	const FString SeatID = PendingSeatInvitationSeatID;
 	if (!bAccepted)
 	{
+		PlayerSeatConsentGrantedWorldTime = -1.0;
 		CancelSeatInvitation(TEXT("player_declined"), true, true);
 		return true;
 	}
@@ -975,8 +1085,18 @@ void UNPCAutonomyComponent::InterruptAutonomy(const FString& Reason)
 		PendingPlanningTriggerAfterAppraisal = TEXT("");
 		LastRequestedAvailableActions.Reset();
 		ResetExpressionMorphs();
-		SuspendOrDiscardPlan(Reason);
-		BeginSeatedConversationExit(Reason, true);
+		// She really sat and talked, and the customer ending it by leaving the seat is a normal social ending:
+		// the sit_with_player step succeeded, so the plan advances after she stands up instead of being parked
+		// on a step that can no longer run. Any other reason (service priority, a new request, ...) is a forced
+		// interruption and still parks the plan. Before the session started nothing counts as success.
+		const bool bSocialSessionEndedNormally = bSeatedConversationSessionStarted
+			&& RuntimePhase == ENPCAutonomyRuntimePhase::SocialSeatSession
+			&& Reason.Equals(TEXT("player_left_social_seat"), ESearchCase::IgnoreCase);
+		if (!bSocialSessionEndedNormally)
+		{
+			SuspendOrDiscardPlan(Reason);
+		}
+		BeginSeatedConversationExit(Reason, !bSocialSessionEndedNormally);
 		return;
 	}
 	StopInteractiveFacingPlayer();
@@ -1000,6 +1120,32 @@ void UNPCAutonomyComponent::InterruptAutonomy(const FString& Reason)
 	PendingPlanningTriggerAfterAppraisal = TEXT("");
 	ResetExpressionMorphs();
 	LastRequestedAvailableActions.Reset();
+	// A seated conversation that already ended normally and was only standing up is a finished step. If the
+	// stand-up itself is interrupted, advance the plan first so it is not parked on sit_with_player again.
+	if (bActivityRunning
+		&& CurrentActivityID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase)
+		&& RuntimePhase == ENPCAutonomyRuntimePhase::SocialSeatExiting
+		&& bSeatedConversationSessionStarted
+		&& !bSeatedConversationExitWasInterrupted
+		&& ActivePlan.Status == ENPCAutonomyPlanStatus::Active
+		&& ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
+		&& ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd().Equals(
+			TEXT("sit_with_player"), ESearchCase::IgnoreCase))
+	{
+		++ActivePlan.CurrentStepIndex;
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[NPCSeat] stand-up interrupted after a normal ending; sit_with_player counted as completed. Reason=%s NextStep=%d/%d"),
+			*Reason,
+			ActivePlan.CurrentStepIndex + 1,
+			ActivePlan.Steps.Num());
+		if (!ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
+		{
+			RecordPlanEvent(TEXT("plan_completed"), TEXT("completed"));
+			ClearActivePlan(TEXT("completed"));
+		}
+	}
 	SuspendOrDiscardPlan(Reason);
 
 	if (bActivityRunning)
@@ -1134,9 +1280,8 @@ bool UNPCAutonomyComponent::RequestDiningAreaCleanup(const FString& TableID)
 		}
 	}
 
-	// An explicit service request supersedes any suspended daily agenda.
-	InterruptAutonomy(TEXT("world_state_changed"));
-	ClearActivePlan(TEXT("explicit_cleanup_request"));
+	// The service plan takes the foreground, but a persistent daily plan is parked instead of erased.
+	InterruptAutonomy(TEXT("explicit_cleanup_request"));
 
 	const FName CleanupTag(TEXT("dining_area_needs_tidy"));
 	WorldStateTags.Add(CleanupTag, true);
@@ -1152,6 +1297,11 @@ bool UNPCAutonomyComponent::RequestDiningAreaCleanup(const FString& TableID)
 	ActivePlan.Commitment = TEXT("medium");
 	ActivePlan.Trigger = TEXT("explicit_player_cleanup_request");
 	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	ActivePlanID = NextSuspendedPlanID++;
+	ActivePlanResumeCount = 0;
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+	bActivePlanPendingResumeStart = false;
 	LastDecisionReason = ActivePlan.Trigger;
 	MarkMeaningfulContextChange(ActivePlan.Trigger);
 
@@ -1236,6 +1386,18 @@ bool UNPCAutonomyComponent::HasProtectedTaskInProgress() const
 	{
 		return true;
 	}
+	for (const FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		for (int32 Index = FMath::Max(SuspendedPlan.Plan.CurrentStepIndex, 0);
+			Index < SuspendedPlan.Plan.Steps.Num();
+			++Index)
+		{
+			if (IsProtectedTask(SuspendedPlan.Plan.Steps[Index]))
+			{
+				return true;
+			}
+		}
+	}
 	if (ActivePlan.Status == ENPCAutonomyPlanStatus::None)
 	{
 		return false;
@@ -1307,7 +1469,7 @@ FString UNPCAutonomyComponent::BuildInteractiveDialogueContext(const FCafeWorldS
 		SessionObject->SetStringField(TEXT("phase"), Phase);
 		SessionObject->SetBoolField(TEXT("ordinary_dialogue_keeps_seated"), true);
 		SessionObject->SetBoolField(TEXT("upper_body_performance_available"), !SeatedConversationAnimation.IsNull());
-		SessionObject->SetBoolField(TEXT("suspended_plan_waiting"), ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended);
+		SessionObject->SetBoolField(TEXT("suspended_plan_waiting"), !SuspendedPlans.IsEmpty());
 		SessionObject->SetNumberField(
 			TEXT("elapsed_seconds"),
 			SeatedConversationStartedWorldTime > 0.0 && GetWorld()
@@ -1488,19 +1650,23 @@ FString UNPCAutonomyComponent::BuildInteractiveDialogueContext(const FCafeWorldS
 	EmotionObject->SetNumberField(TEXT("mood_valence"), EmotionState.MoodValence);
 	Root->SetObjectField(TEXT("current_emotional_state"), EmotionObject);
 
-	if (ActivePlan.Status != ENPCAutonomyPlanStatus::None)
+	const FNPCAutonomyPlan* ContextPlan = ActivePlan.Status != ENPCAutonomyPlanStatus::None
+		? &ActivePlan
+		: SuspendedPlans.IsEmpty() ? nullptr : &SuspendedPlans.Last().Plan;
+	const FNPCSuspendedPlan* ContextSuspendedPlan = ActivePlan.Status == ENPCAutonomyPlanStatus::None
+		&& !SuspendedPlans.IsEmpty() ? &SuspendedPlans.Last() : nullptr;
+	if (ContextPlan)
 	{
 		TSharedRef<FJsonObject> PlanObject = MakeShared<FJsonObject>();
-		PlanObject->SetStringField(TEXT("goal"), ActivePlan.Goal);
+		PlanObject->SetStringField(TEXT("goal"), ContextPlan->Goal);
 		PlanObject->SetStringField(
 			TEXT("status"),
-			ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended ? TEXT("suspended") : TEXT("active"));
-		PlanObject->SetNumberField(TEXT("current_step_index"), ActivePlan.CurrentStepIndex);
-		if (ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended
-			&& ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
+			ContextSuspendedPlan ? TEXT("suspended") : TEXT("active"));
+		PlanObject->SetNumberField(TEXT("current_step_index"), ContextPlan->CurrentStepIndex);
+		if (ContextSuspendedPlan && ContextPlan->Steps.IsValidIndex(ContextPlan->CurrentStepIndex))
 		{
 			// What she would go back to if the player lets her leave (see player_released_npc).
-			const FString StepID = ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd();
+			const FString StepID = ContextPlan->Steps[ContextPlan->CurrentStepIndex].TrimStartAndEnd();
 			const FNPCAutonomyActivityDefinition* StepActivity = FindActivityDefinition(StepID);
 			PlanObject->SetStringField(
 				TEXT("interrupted_step"),
@@ -1509,7 +1675,7 @@ FString UNPCAutonomyComponent::BuildInteractiveDialogueContext(const FCafeWorldS
 				TEXT("waiting_for_player_release"),
 				ServiceManager
 					&& ServiceManager->CurrentState == ECafeServiceState::WaitingForOrder
-					&& !bSuspendedPlanReleased);
+					&& !ContextSuspendedPlan->bReleased);
 		}
 		Root->SetObjectField(TEXT("active_plan"), PlanObject);
 	}
@@ -1891,7 +2057,10 @@ void UNPCAutonomyComponent::UpdateInternalState(float DeltaSeconds)
 	const bool bOutstandingTask = HasOutstandingTask();
 	const bool bTaskIsAlreadyBeingHandled = bOutstandingTask
 		&& (ActivePlan.Status == ENPCAutonomyPlanStatus::Active
-			|| ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended
+			|| SuspendedPlans.ContainsByPredicate([this](const FNPCSuspendedPlan& Plan)
+			{
+				return HasRemainingTaskStep(Plan.Plan);
+			})
 			|| (bActivityRunning && !bCurrentActivityIsAmbient));
 	if (bOutstandingTask && !bTaskIsAlreadyBeingHandled)
 	{
@@ -2061,38 +2230,49 @@ void UNPCAutonomyComponent::MarkMeaningfulContextChange(const FString& Trigger)
 // Concern competition: the unfinished plan competes with other concerns by score
 // ---------------------------------------------------------------------------------------------------
 
-FString UNPCAutonomyComponent::GetPlanPlantID() const
+FString UNPCAutonomyComponent::GetPlanPlantID(
+	const FNPCAutonomyPlan& Plan,
+	const FString& PlanUnfinishedWaterPlantID) const
 {
-	if (!ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
-		|| !ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd().Equals(TEXT("water_flower"), ESearchCase::IgnoreCase))
+	if (!Plan.Steps.IsValidIndex(Plan.CurrentStepIndex)
+		|| !Plan.Steps[Plan.CurrentStepIndex].TrimStartAndEnd().Equals(TEXT("water_flower"), ESearchCase::IgnoreCase))
 	{
 		return FString();
 	}
-	if (!UnfinishedWaterPlantID.IsEmpty())
+	if (!PlanUnfinishedWaterPlantID.IsEmpty())
 	{
-		return UnfinishedWaterPlantID;
+		return PlanUnfinishedWaterPlantID;
 	}
-	return BoundWaterPlant.IsValid() ? BoundWaterPlant->PlantID : FString();
+	return &Plan == &ActivePlan && BoundWaterPlant.IsValid() ? BoundWaterPlant->PlantID : FString();
 }
 
 float UNPCAutonomyComponent::ComputePlanConcern(FString* OutBreakdown) const
 {
-	if (ActivePlan.Status == ENPCAutonomyPlanStatus::None)
+	return ComputePlanConcern(ActivePlan, PlanSuspendedWorldTime, UnfinishedWaterPlantID, OutBreakdown);
+}
+
+float UNPCAutonomyComponent::ComputePlanConcern(
+	const FNPCAutonomyPlan& Plan,
+	double SuspendedAtTime,
+	const FString& PlanUnfinishedWaterPlantID,
+	FString* OutBreakdown) const
+{
+	if (Plan.Status == ENPCAutonomyPlanStatus::None || Plan.Steps.IsEmpty())
 	{
 		return 0.0f;
 	}
 	const UWorld* World = GetWorld();
 	const double Now = World ? World->GetTimeSeconds() : 0.0;
 
-	float Base = ActivePlan.Commitment.Equals(TEXT("medium"), ESearchCase::IgnoreCase)
+	float Base = Plan.Commitment.Equals(TEXT("medium"), ESearchCase::IgnoreCase)
 		? PlanBaseConcernMedium
 		: PlanBaseConcernLow;
 	float TaskBonus = 0.0f;
 	if (bResumeTaskPlansAfterService)
 	{
-		for (int32 StepIndex = ActivePlan.CurrentStepIndex; StepIndex < ActivePlan.Steps.Num(); ++StepIndex)
+		for (int32 StepIndex = Plan.CurrentStepIndex; StepIndex < Plan.Steps.Num(); ++StepIndex)
 		{
-			const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(ActivePlan.Steps[StepIndex]);
+			const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(Plan.Steps[StepIndex]);
 			if (Activity && Activity->Category == ENPCAutonomyActivityCategory::Task)
 			{
 				TaskBonus = PlanTaskStepBonus;
@@ -2100,12 +2280,12 @@ float UNPCAutonomyComponent::ComputePlanConcern(FString* OutBreakdown) const
 			}
 		}
 	}
-	const double Age = PlanSuspendedWorldTime >= 0.0 ? FMath::Max(Now - PlanSuspendedWorldTime, 0.0) : 0.0;
+	const double Age = SuspendedAtTime >= 0.0 ? FMath::Max(Now - SuspendedAtTime, 0.0) : 0.0;
 	const float Decay = FMath::Pow(0.5f, static_cast<float>(Age) / FMath::Max(PlanConcernHalfLifeSeconds, 1.0f));
 	const float CommitmentPart = (Base + TaskBonus) * Decay;
 
 	float WaterPart = 0.0f;
-	const FString PlantID = GetPlanPlantID();
+	const FString PlantID = GetPlanPlantID(Plan, PlanUnfinishedWaterPlantID);
 	if (!PlantID.IsEmpty())
 	{
 		TArray<FNPCConcern> Concerns;
@@ -2125,7 +2305,7 @@ float UNPCAutonomyComponent::ComputePlanConcern(FString* OutBreakdown) const
 	{
 		*OutBreakdown = FString::Printf(
 			TEXT("commitment=%s base=%.0f task=%.0f decay=%.2f age=%.0fs water(%s)=%.0f"),
-			*ActivePlan.Commitment,
+			*Plan.Commitment,
 			Base,
 			TaskBonus,
 			Decay,
@@ -2136,11 +2316,22 @@ float UNPCAutonomyComponent::ComputePlanConcern(FString* OutBreakdown) const
 	return Score;
 }
 
+float UNPCAutonomyComponent::ComputeSuspendedPlanConcern(
+	const FNPCSuspendedPlan& SuspendedPlan,
+	FString* OutBreakdown) const
+{
+	return ComputePlanConcern(
+		SuspendedPlan.Plan,
+		SuspendedPlan.SuspendedAtWorldTime,
+		SuspendedPlan.UnfinishedWaterPlantID,
+		OutBreakdown);
+}
+
 bool UNPCAutonomyComponent::ResolvePlanCompetition(FString& OutDropReason) const
 {
 	FString Breakdown;
 	const float PlanScore = ComputePlanConcern(&Breakdown);
-	const FString OwnPlantID = GetPlanPlantID();
+	const FString OwnPlantID = GetPlanPlantID(ActivePlan, UnfinishedWaterPlantID);
 
 	TArray<FNPCConcern> Concerns;
 	BuildConcerns(Concerns);
@@ -2219,6 +2410,671 @@ FString UNPCAutonomyComponent::GetActivityUnavailableReason(const FNPCAutonomyAc
 		return FString::Printf(TEXT("no_scene_target:%s"), *Activity.TargetSceneTag);
 	}
 	return TEXT("cooldown_or_other");
+}
+
+FString UNPCAutonomyComponent::GetPlanGateName(ENPCPlanGate Gate)
+{
+	switch (Gate)
+	{
+	case ENPCPlanGate::Invalid: return TEXT("invalid");
+	case ENPCPlanGate::Blocked: return TEXT("blocked");
+	case ENPCPlanGate::StepsBroken: return TEXT("steps_broken");
+	default: return TEXT("ready");
+	}
+}
+
+FString UNPCAutonomyComponent::GetPlanOutcomeName(ENPCPlanOutcome Outcome)
+{
+	switch (Outcome)
+	{
+	case ENPCPlanOutcome::Resume: return TEXT("resume");
+	case ENPCPlanOutcome::Abandon: return TEXT("abandon");
+	case ENPCPlanOutcome::Replan: return TEXT("replan");
+	default: return TEXT("keep_suspended");
+	}
+}
+
+bool UNPCAutonomyComponent::HasRemainingTaskStep(const FNPCAutonomyPlan& Plan) const
+{
+	for (int32 StepIndex = FMath::Max(Plan.CurrentStepIndex, 0); StepIndex < Plan.Steps.Num(); ++StepIndex)
+	{
+		const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(Plan.Steps[StepIndex]);
+		if (Activity
+			&& (Activity->Category == ENPCAutonomyActivityCategory::Task || Activity->bRequiredTaskStep))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void UNPCAutonomyComponent::GetRemainingPlanStepCategories(
+	const FNPCAutonomyPlan& Plan,
+	bool& bOutHasTask,
+	bool& bOutHasPreference) const
+{
+	bOutHasTask = false;
+	bOutHasPreference = false;
+	for (int32 StepIndex = FMath::Max(Plan.CurrentStepIndex, 0); StepIndex < Plan.Steps.Num(); ++StepIndex)
+	{
+		const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(Plan.Steps[StepIndex].TrimStartAndEnd());
+		if (!Activity)
+		{
+			continue;
+		}
+		if (Activity->Category == ENPCAutonomyActivityCategory::Task || Activity->bRequiredTaskStep)
+		{
+			bOutHasTask = true;
+		}
+		else if (Activity->Category == ENPCAutonomyActivityCategory::Preference)
+		{
+			bOutHasPreference = true;
+		}
+	}
+}
+
+bool UNPCAutonomyComponent::ShouldPersistActivePlan(const FString& InterruptionReason) const
+{
+	// Whether an interrupted plan is an unfinished intention worth keeping is decided by what is still left
+	// to do (activity category), not by the commitment label alone: the LLM labels leisure plans "medium" too.
+	if (ActivePlan.Status == ENPCAutonomyPlanStatus::None
+		|| InterruptionReason.Equals(TEXT("end_play"), ESearchCase::IgnoreCase)
+		|| InterruptionReason.Equals(TEXT("autonomy_disabled"), ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+
+	bool bHasRemainingTask = false;
+	bool bHasRemainingPreference = false;
+	GetRemainingPlanStepCategories(ActivePlan, bHasRemainingTask, bHasRemainingPreference);
+
+	// A watering pass in progress whose plant still needs water is always resumable.
+	if (bActivityRunning
+		&& CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase)
+		&& BoundWaterPlant.IsValid()
+		&& BoundWaterPlant->NeedsWater())
+	{
+		return true;
+	}
+	// The customer asked her to sit with them: keep what she was doing only if it was task or preference work.
+	if (InterruptionReason.Equals(TEXT("player_requested_social_seat"), ESearchCase::IgnoreCase))
+	{
+		return bHasRemainingTask || bHasRemainingPreference;
+	}
+	if (bHasRemainingTask && bResumeTaskPlansAfterService)
+	{
+		return true;
+	}
+	if (bHasRemainingPreference && ActivePlan.Commitment.Equals(TEXT("medium"), ESearchCase::IgnoreCase))
+	{
+		return true;
+	}
+	// Only leisure / expression steps remain: it ends here, even when labelled "medium".
+	return false;
+}
+
+ENPCPlanGate UNPCAutonomyComponent::EvaluateSuspendedPlanGate(
+	const FNPCSuspendedPlan& SuspendedPlan,
+	FString& OutReason,
+	bool bEmitLog) const
+{
+	OutReason.Reset();
+	const FNPCAutonomyPlan& Plan = SuspendedPlan.Plan;
+	if (Plan.Steps.IsEmpty() || !Plan.Steps.IsValidIndex(Plan.CurrentStepIndex))
+	{
+		OutReason = TEXT("no_remaining_step");
+		return ENPCPlanGate::Invalid;
+	}
+
+	const FString StepID = Plan.Steps[Plan.CurrentStepIndex].TrimStartAndEnd();
+	const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(StepID);
+	if (!Activity)
+	{
+		OutReason = FString::Printf(TEXT("activity_not_defined:%s"), *StepID);
+		return ENPCPlanGate::StepsBroken;
+	}
+
+	if (StepID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase)
+		&& !SuspendedPlan.UnfinishedWaterPlantID.IsEmpty())
+	{
+		FString WaterReason;
+		if (!ValidateWaterStepForResume(SuspendedPlan.UnfinishedWaterPlantID, WaterReason, bEmitLog))
+		{
+			OutReason = WaterReason;
+			return WaterReason.Equals(TEXT("target_reserved_by_other"), ESearchCase::IgnoreCase)
+				? ENPCPlanGate::Blocked
+				: ENPCPlanGate::Invalid;
+		}
+	}
+
+	if (StepID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase)
+		&& (!ServiceManager || !ServiceManager->CurrentPlayerActor))
+	{
+		OutReason = TEXT("player_no_longer_present");
+		return ENPCPlanGate::Invalid;
+	}
+
+	// A resume that just failed to start waits a fixed time before it competes again.
+	if (SuspendedPlan.RetryNotBeforeWorldTime >= 0.0)
+	{
+		const UWorld* GateWorld = GetWorld();
+		if (GateWorld && GateWorld->GetTimeSeconds() < SuspendedPlan.RetryNotBeforeWorldTime)
+		{
+			OutReason = TEXT("resume_retry_cooldown");
+			return ENPCPlanGate::Blocked;
+		}
+	}
+
+	if (ServiceManager
+		&& ServiceManager->CurrentState == ECafeServiceState::WaitingForOrder
+		&& !SuspendedPlan.bReleased)
+	{
+		OutReason = TEXT("waiting_for_player_release");
+		return ENPCPlanGate::Blocked;
+	}
+	if (!ServiceManager || !IsServiceStateAutonomyAllowed(ServiceManager->CurrentState))
+	{
+		OutReason = FString::Printf(TEXT("service_blocked:%s"), *GetServiceStateName());
+		return ENPCPlanGate::Blocked;
+	}
+
+	if (!IsActivityAvailable(*Activity))
+	{
+		OutReason = GetActivityUnavailableReason(*Activity);
+		if (OutReason.StartsWith(TEXT("world_state_missing"), ESearchCase::IgnoreCase)
+			|| OutReason.StartsWith(TEXT("no_scene_target"), ESearchCase::IgnoreCase))
+		{
+			return ENPCPlanGate::Invalid;
+		}
+		if (OutReason.Equals(TEXT("cooldown_or_other"), ESearchCase::IgnoreCase))
+		{
+			return ENPCPlanGate::Blocked;
+		}
+		return ENPCPlanGate::StepsBroken;
+	}
+
+	OutReason = TEXT("ready");
+	return ENPCPlanGate::Ready;
+}
+
+void UNPCAutonomyComponent::RecordSuspendedPlanEvent(
+	const TCHAR* EventType,
+	const FNPCSuspendedPlan& SuspendedPlan,
+	const FString& Reason,
+	ENPCPlanGate Gate,
+	float Score,
+	const FString& ScoreBreakdown) const
+{
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetNumberField(TEXT("plan_id"), SuspendedPlan.PlanID);
+	Payload->SetStringField(TEXT("goal"), SuspendedPlan.Plan.Goal);
+	Payload->SetStringField(TEXT("steps"), FString::Join(SuspendedPlan.Plan.Steps, TEXT(",")));
+	Payload->SetNumberField(TEXT("step_index"), SuspendedPlan.Plan.CurrentStepIndex);
+	Payload->SetStringField(TEXT("interruption_reason"), SuspendedPlan.InterruptionReason);
+	Payload->SetStringField(TEXT("reason"), Reason);
+	Payload->SetStringField(TEXT("gate"), GetPlanGateName(Gate));
+	Payload->SetStringField(TEXT("outcome"), GetPlanOutcomeName(SuspendedPlan.LastOutcome));
+	// Score and breakdown are supplied by the caller from one computation; nothing is recomputed here.
+	Payload->SetNumberField(TEXT("score"), Score);
+	Payload->SetStringField(TEXT("score_breakdown"), ScoreBreakdown);
+	Payload->SetStringField(TEXT("unfinished_plant"), SuspendedPlan.UnfinishedWaterPlantID);
+	Payload->SetBoolField(TEXT("released"), SuspendedPlan.bReleased);
+	Payload->SetNumberField(TEXT("resume_count"), SuspendedPlan.ResumeCount);
+	Payload->SetNumberField(TEXT("resume_attempt"), SuspendedPlan.ResumeAttemptCount);
+	Payload->SetNumberField(TEXT("resume_failure_count"), SuspendedPlan.ResumeFailureCount);
+	const UWorld* EventWorld = GetWorld();
+	const double EventNow = EventWorld ? EventWorld->GetTimeSeconds() : 0.0;
+	Payload->SetNumberField(TEXT("retry_not_before"), SuspendedPlan.RetryNotBeforeWorldTime);
+	Payload->SetNumberField(
+		TEXT("retry_wait_seconds"),
+		SuspendedPlan.RetryNotBeforeWorldTime >= 0.0
+			? FMath::Max(SuspendedPlan.RetryNotBeforeWorldTime - EventNow, 0.0)
+			: 0.0);
+	Payload->SetNumberField(
+		TEXT("suspended_seconds"),
+		SuspendedPlan.SuspendedAtWorldTime >= 0.0
+			? FMath::Max(EventNow - SuspendedPlan.SuspendedAtWorldTime, 0.0)
+			: 0.0);
+	Payload->SetNumberField(TEXT("pool_size"), SuspendedPlans.Num());
+	RecordResearchEvent(EventType, Payload);
+
+	const UWorld* PanelWorld = GetWorld();
+	const double PanelNow = PanelWorld ? PanelWorld->GetTimeSeconds() : 0.0;
+	FString HistoryEntry = FString::Printf(
+		TEXT("%02d:%02d  %s - #%d %s [%s %.0f]"),
+		FMath::FloorToInt(PanelNow / 60.0),
+		FMath::FloorToInt(FMath::Fmod(PanelNow, 60.0)),
+		EventType,
+		SuspendedPlan.PlanID,
+		*Reason,
+		*GetPlanGateName(Gate),
+		Score);
+	PlanHistoryLog.Add(HistoryEntry);
+	while (PlanHistoryLog.Num() > 16)
+	{
+		PlanHistoryLog.RemoveAt(0);
+	}
+}
+
+void UNPCAutonomyComponent::ResetActivePlanAfterPooling()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PlanThoughtDisplayTimerHandle);
+	}
+	PendingPlanSurfaceThought.Reset();
+	ActivePlan = FNPCAutonomyPlan();
+	ActivePlanID = 0;
+	ActivePlanResumeCount = 0;
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+	bActivePlanPendingResumeStart = false;
+	UnfinishedWaterPlantID.Reset();
+	UnfinishedWaterSinceWorldTime = -1.0;
+	PlanSuspendedWorldTime = -1.0;
+	if (bExpressionOverlayHeldByPlan)
+	{
+		ResetExpressionMorphs();
+	}
+}
+
+void UNPCAutonomyComponent::AbandonSuspendedPlan(int32 PlanIndex, const FString& Reason)
+{
+	if (!SuspendedPlans.IsValidIndex(PlanIndex))
+	{
+		return;
+	}
+	FNPCSuspendedPlan RemovedPlan = SuspendedPlans[PlanIndex];
+	RemovedPlan.LastOutcome = ENPCPlanOutcome::Abandon;
+	FString ScoreBreakdown;
+	const float Score = ComputeSuspendedPlanConcern(RemovedPlan, &ScoreBreakdown);
+	RecordSuspendedPlanEvent(
+		TEXT("plan_pool_abandoned"),
+		RemovedPlan,
+		Reason,
+		RemovedPlan.LastGate,
+		Score,
+		ScoreBreakdown);
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[PlanPool] abandoned. plan_id=%d reason=%s goal=%s gate=%s gate_reason=%s score=%.0f breakdown=%s resume_attempt=%d resume_failure_count=%d outcome=abandon"),
+		RemovedPlan.PlanID,
+		*Reason,
+		*RemovedPlan.Plan.Goal,
+		*GetPlanGateName(RemovedPlan.LastGate),
+		*RemovedPlan.LastGateReason,
+		Score,
+		*ScoreBreakdown,
+		RemovedPlan.ResumeAttemptCount,
+		RemovedPlan.ResumeFailureCount);
+	SuspendedPlans.RemoveAt(PlanIndex);
+}
+
+void UNPCAutonomyComponent::EnforceSuspendedPlanCapacity()
+{
+	const int32 Capacity = FMath::Max(MaxSuspendedPlans, 1);
+	while (SuspendedPlans.Num() > Capacity)
+	{
+		int32 LowestIndex = 0;
+		RefreshSuspendedPlanScore(SuspendedPlans[0]);
+		float LowestScore = SuspendedPlans[0].LastConcernScore;
+		for (int32 Index = 1; Index < SuspendedPlans.Num(); ++Index)
+		{
+			RefreshSuspendedPlanScore(SuspendedPlans[Index]);
+			const float Score = SuspendedPlans[Index].LastConcernScore;
+			if (Score < LowestScore)
+			{
+				LowestScore = Score;
+				LowestIndex = Index;
+			}
+		}
+		AbandonSuspendedPlan(LowestIndex, TEXT("capacity_eviction"));
+	}
+}
+
+void UNPCAutonomyComponent::RestoreSuspendedPlan(int32 PlanIndex, const TCHAR* SelectionReason)
+{
+	if (!SuspendedPlans.IsValidIndex(PlanIndex))
+	{
+		return;
+	}
+	FNPCSuspendedPlan RestoredPlan = SuspendedPlans[PlanIndex];
+	FString ScoreBreakdown;
+	const float Score = ComputeSuspendedPlanConcern(RestoredPlan, &ScoreBreakdown);
+	SuspendedPlans.RemoveAt(PlanIndex);
+	RestoredPlan.LastOutcome = ENPCPlanOutcome::Resume;
+	// This is only an attempt. ResumeCount and TotalPlansResumed are counted in TryStartCurrentPlanStep once
+	// the resumed step has really started.
+	++RestoredPlan.ResumeAttemptCount;
+	RestoredPlan.RetryNotBeforeWorldTime = -1.0;
+	ActivePlan = RestoredPlan.Plan;
+	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	ActivePlanID = RestoredPlan.PlanID;
+	ActivePlanResumeCount = RestoredPlan.ResumeCount;
+	ActivePlanResumeAttemptCount = RestoredPlan.ResumeAttemptCount;
+	ActivePlanResumeFailureCount = RestoredPlan.ResumeFailureCount;
+	bActivePlanPendingResumeStart = true;
+	UnfinishedWaterPlantID = RestoredPlan.UnfinishedWaterPlantID;
+	UnfinishedWaterSinceWorldTime = RestoredPlan.UnfinishedWaterSinceWorldTime;
+	PlanSuspendedWorldTime = -1.0;
+	LastDecisionReason = ActivePlan.Trigger.IsEmpty() ? TEXT("plan_pool_resume") : ActivePlan.Trigger;
+	RecordSuspendedPlanEvent(
+		TEXT("plan_pool_selected"),
+		RestoredPlan,
+		FString(SelectionReason),
+		ENPCPlanGate::Ready,
+		Score,
+		ScoreBreakdown);
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[PlanPool] restored to foreground. ID=%d Goal=%s Step=%d/%d Remaining=%d ResumeAttempt=%d ResumeFailureCount=%d"),
+		ActivePlanID,
+		*ActivePlan.Goal,
+		ActivePlan.CurrentStepIndex + 1,
+		ActivePlan.Steps.Num(),
+		SuspendedPlans.Num(),
+		ActivePlanResumeAttemptCount,
+		ActivePlanResumeFailureCount);
+}
+
+void UNPCAutonomyComponent::RefreshSuspendedPlanScore(FNPCSuspendedPlan& SuspendedPlan) const
+{
+	FString Breakdown;
+	SuspendedPlan.LastConcernScore = ComputeSuspendedPlanConcern(SuspendedPlan, &Breakdown);
+	SuspendedPlan.LastConcernBreakdown = MoveTemp(Breakdown);
+}
+
+void UNPCAutonomyComponent::ReturnPlanToPoolAfterResumeFailure(
+	FNPCSuspendedPlan FailedPlan,
+	const FString& FailureReason)
+{
+	const UWorld* World = GetWorld();
+	const double Now = World ? World->GetTimeSeconds() : 0.0;
+	// FailedPlan is the pool record as it was before the attempt, so its suspension time, interruption reason
+	// and successful ResumeCount are unchanged; only the attempt and failure counters move.
+	++FailedPlan.ResumeAttemptCount;
+	++FailedPlan.ResumeFailureCount;
+	FailedPlan.RetryNotBeforeWorldTime = Now + FMath::Max(SuspendedPlanResumeRetrySeconds, 0.0f);
+	FailedPlan.LastGate = ENPCPlanGate::Blocked;
+	FailedPlan.LastGateReason = TEXT("resume_retry_cooldown");
+	FailedPlan.LastOutcome = ENPCPlanOutcome::KeepSuspended;
+
+	// The failed start may have left foreground plan state behind; the pool record is the source of truth.
+	ResetActivePlanAfterPooling();
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+
+	const int32 StoredIndex = SuspendedPlans.Add(FailedPlan);
+	RefreshSuspendedPlanScore(SuspendedPlans[StoredIndex]);
+	const FNPCSuspendedPlan& Stored = SuspendedPlans[StoredIndex];
+	RecordSuspendedPlanEvent(
+		TEXT("plan_pool_resume_failed"),
+		Stored,
+		FailureReason,
+		Stored.LastGate,
+		Stored.LastConcernScore,
+		Stored.LastConcernBreakdown);
+	UE_LOG(
+		LogTemp,
+		Warning,
+		TEXT("[PlanPool] resume failed. plan_id=%d reason=%s gate=%s gate_reason=%s resume_attempt=%d resume_failure_count=%d retry_not_before=%.1f (in %.1fs) outcome=%s"),
+		Stored.PlanID,
+		*FailureReason,
+		*GetPlanGateName(Stored.LastGate),
+		*Stored.LastGateReason,
+		Stored.ResumeAttemptCount,
+		Stored.ResumeFailureCount,
+		Stored.RetryNotBeforeWorldTime,
+		FMath::Max(Stored.RetryNotBeforeWorldTime - Now, 0.0),
+		*GetPlanOutcomeName(Stored.LastOutcome));
+}
+
+int32 UNPCAutonomyComponent::FindSuspendedPlanIndexByID(int32 PlanID) const
+{
+	return SuspendedPlans.IndexOfByPredicate([PlanID](const FNPCSuspendedPlan& Plan)
+	{
+		return Plan.PlanID == PlanID;
+	});
+}
+
+void UNPCAutonomyComponent::ComputePlanPoolLocalDecision(FNPCPlanPoolLocalDecision& OutDecision) const
+{
+	// Read-only: gates are evaluated without diagnostics, nothing in the pool or the world is changed. The
+	// production resume path (TryResumeBestSuspendedPlan) and the experiment dry-run both use this result.
+	OutDecision = FNPCPlanPoolLocalDecision();
+	for (int32 Index = 0; Index < SuspendedPlans.Num(); ++Index)
+	{
+		const FNPCSuspendedPlan& Plan = SuspendedPlans[Index];
+		FNPCPlanPoolCandidateResult& Result = OutDecision.Candidates.AddDefaulted_GetRef();
+		Result.PlanID = Plan.PlanID;
+		Result.Goal = Plan.Plan.Goal;
+		Result.CurrentStep = Plan.Plan.Steps.IsValidIndex(Plan.Plan.CurrentStepIndex)
+			? Plan.Plan.Steps[Plan.Plan.CurrentStepIndex]
+			: FString();
+		Result.Gate = EvaluateSuspendedPlanGate(Plan, Result.GateReason, false);
+		Result.Score = ComputeSuspendedPlanConcern(Plan, &Result.ScoreBreakdown);
+		if (Result.Gate == ENPCPlanGate::Invalid)
+		{
+			Result.Recommendation = ENPCPlanOutcome::Abandon;
+			Result.RecommendationReason = Result.GateReason;
+		}
+		else if (Result.Gate != ENPCPlanGate::Ready)
+		{
+			Result.Recommendation = ENPCPlanOutcome::KeepSuspended;
+			Result.RecommendationReason = FString::Printf(TEXT("gate_%s"), *GetPlanGateName(Result.Gate));
+		}
+		else
+		{
+			Result.Recommendation = ENPCPlanOutcome::KeepSuspended;
+			Result.RecommendationReason = bEnableConcernCompetition && Result.Score < PlanKeepThreshold
+				? TEXT("below_keep_threshold")
+				: TEXT("lower_score");
+		}
+	}
+
+	int32 BestCandidate = INDEX_NONE;
+	float BestScore = -1.0f;
+	for (int32 CandidateIndex = 0; CandidateIndex < OutDecision.Candidates.Num(); ++CandidateIndex)
+	{
+		const FNPCPlanPoolCandidateResult& Result = OutDecision.Candidates[CandidateIndex];
+		if (Result.Gate == ENPCPlanGate::Ready
+			&& (!bEnableConcernCompetition || Result.Score >= PlanKeepThreshold)
+			&& Result.Score > BestScore)
+		{
+			BestCandidate = CandidateIndex;
+			BestScore = Result.Score;
+		}
+	}
+	if (!OutDecision.Candidates.IsValidIndex(BestCandidate))
+	{
+		OutDecision.Recommendation = TEXT("keep_all");
+		return;
+	}
+
+	const FNPCSuspendedPlan& BestPlan = SuspendedPlans[BestCandidate];
+	const FString OwnPlantID = GetPlanPlantID(BestPlan.Plan, BestPlan.UnfinishedWaterPlantID);
+	TArray<FNPCConcern> Concerns;
+	BuildConcerns(Concerns);
+	for (const FNPCConcern& Concern : Concerns)
+	{
+		const bool bRival = (Concern.Kind == TEXT("plant")
+				&& !Concern.Id.Equals(OwnPlantID, ESearchCase::IgnoreCase))
+			|| Concern.Id == TEXT("tired");
+		if (bRival)
+		{
+			OutDecision.RivalId = Concern.Id;
+			OutDecision.RivalScore = Concern.Score;
+			break;
+		}
+	}
+
+	FNPCPlanPoolCandidateResult& Best = OutDecision.Candidates[BestCandidate];
+	if (bEnableConcernCompetition
+		&& !OutDecision.RivalId.IsEmpty()
+		&& OutDecision.RivalScore > BestScore + ConcernCompetitionMargin)
+	{
+		Best.RecommendationReason = FString::Printf(TEXT("outcompeted_by_%s"), *OutDecision.RivalId);
+		OutDecision.OutcompetedPlanID = Best.PlanID;
+		OutDecision.Recommendation = FString::Printf(TEXT("keep_all (#%d outcompeted by %s)"), Best.PlanID, *OutDecision.RivalId);
+		return;
+	}
+
+	Best.Recommendation = ENPCPlanOutcome::Resume;
+	Best.RecommendationReason = TEXT("local_highest_ready");
+	OutDecision.SelectedPlanID = Best.PlanID;
+	OutDecision.Recommendation = FString::Printf(TEXT("resume #%d"), Best.PlanID);
+}
+
+bool UNPCAutonomyComponent::ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDecision& Decision)
+{
+	// 1. Store the computed gate and score on each record and log gate transitions.
+	for (const FNPCPlanPoolCandidateResult& Result : Decision.Candidates)
+	{
+		const int32 Index = FindSuspendedPlanIndexByID(Result.PlanID);
+		if (!SuspendedPlans.IsValidIndex(Index))
+		{
+			continue;
+		}
+		FNPCSuspendedPlan& Candidate = SuspendedPlans[Index];
+		const bool bGateChanged = Candidate.LastGate != Result.Gate
+			|| !Candidate.LastGateReason.Equals(Result.GateReason, ESearchCase::CaseSensitive);
+		Candidate.LastGate = Result.Gate;
+		Candidate.LastGateReason = Result.GateReason;
+		Candidate.LastConcernScore = Result.Score;
+		Candidate.LastConcernBreakdown = Result.ScoreBreakdown;
+		Candidate.LastOutcome = Result.Gate == ENPCPlanGate::Invalid
+			? ENPCPlanOutcome::Abandon
+			: ENPCPlanOutcome::KeepSuspended;
+		if (Result.Gate != ENPCPlanGate::Invalid && bGateChanged)
+		{
+			RecordSuspendedPlanEvent(
+				TEXT("plan_pool_gate_changed"),
+				Candidate,
+				Result.GateReason,
+				Result.Gate,
+				Result.Score,
+				Result.ScoreBreakdown);
+			UE_LOG(
+				LogTemp,
+				Log,
+				TEXT("[PlanPool] gate changed. plan_id=%d gate=%s gate_reason=%s score=%.0f resume_attempt=%d resume_failure_count=%d retry_not_before=%.1f outcome=%s"),
+				Candidate.PlanID,
+				*GetPlanGateName(Result.Gate),
+				*Result.GateReason,
+				Result.Score,
+				Candidate.ResumeAttemptCount,
+				Candidate.ResumeFailureCount,
+				Candidate.RetryNotBeforeWorldTime,
+				*GetPlanOutcomeName(Candidate.LastOutcome));
+		}
+	}
+
+	// 2. Invalid is the only local abandonment.
+	for (const FNPCPlanPoolCandidateResult& Result : Decision.Candidates)
+	{
+		if (Result.Gate == ENPCPlanGate::Invalid)
+		{
+			const int32 Index = FindSuspendedPlanIndexByID(Result.PlanID);
+			if (SuspendedPlans.IsValidIndex(Index))
+			{
+				AbandonSuspendedPlan(Index, Result.GateReason);
+			}
+		}
+	}
+
+	// 3. Best Ready plan lost to a stronger concern: keep everything.
+	if (Decision.OutcompetedPlanID != 0)
+	{
+		const int32 Index = FindSuspendedPlanIndexByID(Decision.OutcompetedPlanID);
+		if (SuspendedPlans.IsValidIndex(Index))
+		{
+			FNPCSuspendedPlan& Candidate = SuspendedPlans[Index];
+			Candidate.LastGateReason = FString::Printf(TEXT("outcompeted_by_%s"), *Decision.RivalId);
+			RecordSuspendedPlanEvent(
+				TEXT("plan_pool_kept"),
+				Candidate,
+				Candidate.LastGateReason,
+				Candidate.LastGate,
+				Candidate.LastConcernScore,
+				Candidate.LastConcernBreakdown);
+		}
+		return false;
+	}
+
+	const int32 BestIndex = Decision.SelectedPlanID != 0
+		? FindSuspendedPlanIndexByID(Decision.SelectedPlanID)
+		: INDEX_NONE;
+	if (!SuspendedPlans.IsValidIndex(BestIndex))
+	{
+		return false;
+	}
+
+	// 4. Resume. Keep the pool record as it was before the attempt: if the step fails to start, this exact
+	// record goes back into the pool with a retry cooldown instead of being re-judged as a fresh interruption.
+	const FNPCSuspendedPlan AttemptedPlan = SuspendedPlans[BestIndex];
+	{
+		// Diagnostics for the resume that is about to be attempted (e.g. [WaterResume] target moisture).
+		FString SelectedGateReason;
+		EvaluateSuspendedPlanGate(AttemptedPlan, SelectedGateReason, true);
+	}
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[PlanPool] resume selected. plan_id=%d gate=%s gate_reason=%s score=%.0f breakdown=%s resume_attempt=%d resume_failure_count=%d outcome=resume"),
+		AttemptedPlan.PlanID,
+		*GetPlanGateName(AttemptedPlan.LastGate),
+		*AttemptedPlan.LastGateReason,
+		AttemptedPlan.LastConcernScore,
+		*AttemptedPlan.LastConcernBreakdown,
+		AttemptedPlan.ResumeAttemptCount + 1,
+		AttemptedPlan.ResumeFailureCount);
+	RestoreSuspendedPlan(BestIndex);
+	if (TryStartCurrentPlanStep(true))
+	{
+		return true;
+	}
+
+	const FString ResumeFailure = LastPlanStepFailureReason.IsEmpty()
+		? TEXT("resume_start_failed")
+		: FString::Printf(TEXT("resume_start_failed:%s"), *LastPlanStepFailureReason);
+	ReturnPlanToPoolAfterResumeFailure(AttemptedPlan, ResumeFailure);
+	return false;
+}
+
+bool UNPCAutonomyComponent::TryResumeBestSuspendedPlan()
+{
+	if (SuspendedPlans.IsEmpty()
+		|| ActivePlan.Status != ENPCAutonomyPlanStatus::None
+		|| bActivityRunning
+		|| bDecisionPending
+		|| bAppraisalPending)
+	{
+		return false;
+	}
+
+	FNPCPlanPoolLocalDecision Decision;
+	ComputePlanPoolLocalDecision(Decision);
+	return ApplyPlanPoolLocalDecision(Decision);
+}
+
+bool UNPCAutonomyComponent::HasReleasedSuspendedPlan() const
+{
+	return SuspendedPlans.ContainsByPredicate([](const FNPCSuspendedPlan& Plan)
+	{
+		return Plan.bReleased;
+	});
+}
+
+bool UNPCAutonomyComponent::IsSuspendedPlanWaitingForRelease() const
+{
+	return ServiceManager
+		&& ServiceManager->CurrentState == ECafeServiceState::WaitingForOrder
+		&& SuspendedPlans.ContainsByPredicate([](const FNPCSuspendedPlan& Plan)
+	{
+		return !Plan.bReleased;
+	});
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2346,7 +3202,41 @@ void UNPCAutonomyComponent::GetPlanPanelData(FNPCPlanPanelData& OutData) const
 	OutData.TriggerPressure = ConcernTriggerPressure;
 	OutData.LastFailureReason = LastPlanStepFailureReason;
 	OutData.Condition = GetExperimentConditionName();
+	OutData.MaxSuspendedPlans = FMath::Max(MaxSuspendedPlans, 1);
+	for (const FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		FNPCSuspendedPlanPanelData PanelPlan;
+		PanelPlan.PlanID = SuspendedPlan.PlanID;
+		PanelPlan.Goal = SuspendedPlan.Plan.Goal;
+		PanelPlan.CurrentStep = SuspendedPlan.Plan.Steps.IsValidIndex(SuspendedPlan.Plan.CurrentStepIndex)
+			? SuspendedPlan.Plan.Steps[SuspendedPlan.Plan.CurrentStepIndex]
+			: FString();
+		PanelPlan.InterruptionReason = SuspendedPlan.InterruptionReason;
+		// Read-only refresh (several times per second): no diagnostics, no research events.
+		PanelPlan.Gate = EvaluateSuspendedPlanGate(SuspendedPlan, PanelPlan.GateReason, false);
+		PanelPlan.ConcernScore = ComputeSuspendedPlanConcern(SuspendedPlan, &PanelPlan.ConcernBreakdown);
+		PanelPlan.LastOutcome = SuspendedPlan.LastOutcome;
+		PanelPlan.bReleased = SuspendedPlan.bReleased;
+		PanelPlan.ResumeCount = SuspendedPlan.ResumeCount;
+		PanelPlan.ResumeFailureCount = SuspendedPlan.ResumeFailureCount;
+		PanelPlan.bInjectedByExperiment = PlanPoolExperimentInjectedPlanIDs.Contains(SuspendedPlan.PlanID);
+		PanelPlan.RetrySecondsRemaining = (World && SuspendedPlan.RetryNotBeforeWorldTime >= 0.0)
+			? static_cast<float>(FMath::Max(SuspendedPlan.RetryNotBeforeWorldTime - World->GetTimeSeconds(), 0.0))
+			: 0.0f;
+		OutData.SuspendedPlans.Add(MoveTemp(PanelPlan));
+	}
 	OutData.History = PlanHistoryLog;
+	OutData.ExperimentScenarioId = PlanPoolExperimentScenarioId;
+	OutData.ExperimentSeed = PlanPoolExperimentSeed;
+	OutData.bExperimentFrozen = bPlanPoolExperimentFrozen;
+	OutData.bExperimentExecuted = bPlanPoolExperimentExecuted;
+	for (const FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		if (PlanPoolExperimentInjectedPlanIDs.Contains(SuspendedPlan.PlanID))
+		{
+			++OutData.ExperimentInjectedPlanCount;
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2380,16 +3270,37 @@ void UNPCAutonomyComponent::BuildConcerns(TArray<FNPCConcern>& OutConcerns) cons
 			100.0f);
 		Concern.Detail = FString::Printf(TEXT("%s is %s (moisture %.0f)"),
 			*Plant->PlantID, *Plant->GetMoistureTierName(), Plant->GetMoisture());
-		if (!UnfinishedWaterPlantID.IsEmpty()
-			&& Plant->PlantID.Equals(UnfinishedWaterPlantID, ESearchCase::IgnoreCase))
+		float BestUnfinishedBonus = 0.0f;
+		double BestUnfinishedAge = 0.0;
+		auto ConsiderUnfinishedWater = [&](const FString& PlantID, double SinceWorldTime)
 		{
-			// Interrupted halfway: it weighs more than a fresh dry plant, and fades the longer it waits.
-			const double Age = UnfinishedWaterSinceWorldTime >= 0.0 ? FMath::Max(Now - UnfinishedWaterSinceWorldTime, 0.0) : 0.0;
+			if (PlantID.IsEmpty() || !Plant->PlantID.Equals(PlantID, ESearchCase::IgnoreCase))
+			{
+				return;
+			}
+			const double Age = SinceWorldTime >= 0.0 ? FMath::Max(Now - SinceWorldTime, 0.0) : 0.0;
 			const float Bonus = UnfinishedConcernBonus
 				* FMath::Pow(0.5f, static_cast<float>(Age) / FMath::Max(UnfinishedConcernHalfLifeSeconds, 1.0f));
-			Concern.Score = FMath::Min(Concern.Score + Bonus, 100.0f);
+			if (Bonus > BestUnfinishedBonus)
+			{
+				BestUnfinishedBonus = Bonus;
+				BestUnfinishedAge = Age;
+			}
+		};
+		ConsiderUnfinishedWater(UnfinishedWaterPlantID, UnfinishedWaterSinceWorldTime);
+		for (const FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+		{
+			ConsiderUnfinishedWater(
+				SuspendedPlan.UnfinishedWaterPlantID,
+				SuspendedPlan.UnfinishedWaterSinceWorldTime);
+		}
+		if (BestUnfinishedBonus > 0.0f)
+		{
+			Concern.Score = FMath::Min(Concern.Score + BestUnfinishedBonus, 100.0f);
 			Concern.bUnfinished = true;
-			Concern.Detail += FString::Printf(TEXT(", watering was interrupted %.0fs ago and is unfinished"), Age);
+			Concern.Detail += FString::Printf(
+				TEXT(", watering was interrupted %.0fs ago and is unfinished"),
+				BestUnfinishedAge);
 		}
 		OutConcerns.Add(MoveTemp(Concern));
 	}
@@ -2513,35 +3424,40 @@ void UNPCAutonomyComponent::AppendConcernsToDecisionContext(const TSharedPtr<FJs
 
 bool UNPCAutonomyComponent::ReleaseSuspendedPlan(const TCHAR* Source, float ResumeDelaySeconds)
 {
-	if (ActivePlan.Status != ENPCAutonomyPlanStatus::Suspended)
+	if (SuspendedPlans.IsEmpty())
 	{
 		UE_LOG(LogTemp, Log, TEXT("[PlanRelease] source=%s ignored: no suspended plan."), Source);
 		return false;
 	}
 
-	bSuspendedPlanReleased = true;
-	const FString StepID = ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
-		? ActivePlan.Steps[ActivePlan.CurrentStepIndex]
-		: FString();
 	const UWorld* World = GetWorld();
 	const double SilenceSeconds = World ? GetOrderWaitSilenceSeconds(World->GetTimeSeconds()) : 0.0;
-	UE_LOG(
-		LogTemp,
-		Log,
-		TEXT("[PlanRelease] source=%s goal=%s step=%s service=%s silence=%.0fs resumeIn=%.1fs"),
-		Source,
-		*ActivePlan.Goal,
-		*StepID,
-		*GetServiceStateName(),
-		SilenceSeconds,
-		ResumeDelaySeconds);
-	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
-	Payload->SetStringField(TEXT("source"), Source);
-	Payload->SetStringField(TEXT("goal"), ActivePlan.Goal);
-	Payload->SetStringField(TEXT("step"), StepID);
-	Payload->SetStringField(TEXT("service_state"), GetServiceStateName());
-	Payload->SetNumberField(TEXT("silence_seconds"), SilenceSeconds);
-	RecordResearchEvent(TEXT("suspended_plan_released"), Payload);
+	for (FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		SuspendedPlan.bReleased = true;
+		const FString StepID = SuspendedPlan.Plan.Steps.IsValidIndex(SuspendedPlan.Plan.CurrentStepIndex)
+			? SuspendedPlan.Plan.Steps[SuspendedPlan.Plan.CurrentStepIndex]
+			: FString();
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[PlanRelease] source=%s id=%d goal=%s step=%s service=%s silence=%.0fs resumeIn=%.1fs"),
+			Source,
+			SuspendedPlan.PlanID,
+			*SuspendedPlan.Plan.Goal,
+			*StepID,
+			*GetServiceStateName(),
+			SilenceSeconds,
+			ResumeDelaySeconds);
+		TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+		Payload->SetStringField(TEXT("source"), Source);
+		Payload->SetNumberField(TEXT("plan_id"), SuspendedPlan.PlanID);
+		Payload->SetStringField(TEXT("goal"), SuspendedPlan.Plan.Goal);
+		Payload->SetStringField(TEXT("step"), StepID);
+		Payload->SetStringField(TEXT("service_state"), GetServiceStateName());
+		Payload->SetNumberField(TEXT("silence_seconds"), SilenceSeconds);
+		RecordResearchEvent(TEXT("suspended_plan_released"), Payload);
+	}
 
 	if (!bActivityRunning && !bDecisionPending)
 	{
@@ -2639,9 +3555,9 @@ void UNPCAutonomyComponent::SpeakAutonomyIntent(const FString& Intent, const FSt
 	Context->SetStringField(TEXT("intent"), Intent);
 	Context->SetStringField(TEXT("service_state"), GetServiceStateName());
 	Context->SetNumberField(TEXT("customer_silence_seconds"), SilenceSeconds);
-	if (ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended && !ActivePlan.Goal.IsEmpty())
+	if (!SuspendedPlans.IsEmpty() && !SuspendedPlans[0].Plan.Goal.IsEmpty())
 	{
-		Context->SetStringField(TEXT("interrupted_task"), ActivePlan.Goal);
+		Context->SetStringField(TEXT("interrupted_task"), SuspendedPlans[0].Plan.Goal);
 	}
 	FString ContextJson;
 	TSharedRef<TJsonWriter<>> ContextWriter = TJsonWriterFactory<>::Create(&ContextJson);
@@ -2862,17 +3778,16 @@ void UNPCAutonomyComponent::ReleaseWaterBinding(const TCHAR* Reason, bool bCompl
 	}
 
 	Plant->ReleaseReservation(MaidNPCActor);
-	// An unfinished pass is remembered only while the plan that owns it is suspended and will resume.
+	// SuspendOrDiscardPlan stores the plant on the plan before this binding is released.
 	const bool bRemember = !bCompleted
 		&& Plant->NeedsWater()
-		&& ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended;
+		&& SuspendedPlans.ContainsByPredicate([Plant](const FNPCSuspendedPlan& Plan)
+		{
+			return Plan.UnfinishedWaterPlantID.Equals(Plant->PlantID, ESearchCase::IgnoreCase);
+		});
 	if (bRemember)
 	{
-		UnfinishedWaterPlantID = Plant->PlantID;
-		if (const UWorld* World = GetWorld())
-		{
-			UnfinishedWaterSinceWorldTime = World->GetTimeSeconds();
-		}
+		// The owning suspended plan already carries the unfinished state.
 	}
 	else
 	{
@@ -2932,8 +3847,16 @@ void UNPCAutonomyComponent::HandleWateringProgressTick()
 
 bool UNPCAutonomyComponent::ValidateWaterStepForResume(FString& OutReason) const
 {
+	return ValidateWaterStepForResume(UnfinishedWaterPlantID, OutReason);
+}
+
+bool UNPCAutonomyComponent::ValidateWaterStepForResume(
+	const FString& PlantID,
+	FString& OutReason,
+	bool bEmitLog) const
+{
 	// Without an unfinished record this is a fresh watering step; the normal availability check applies.
-	if (UnfinishedWaterPlantID.IsEmpty())
+	if (PlantID.IsEmpty())
 	{
 		return true;
 	}
@@ -2952,7 +3875,7 @@ bool UNPCAutonomyComponent::ValidateWaterStepForResume(FString& OutReason) const
 		{
 			continue;
 		}
-		if (Plant->PlantID.Equals(UnfinishedWaterPlantID, ESearchCase::IgnoreCase))
+		if (Plant->PlantID.Equals(PlantID, ESearchCase::IgnoreCase))
 		{
 			Target = Plant;
 		}
@@ -2962,14 +3885,17 @@ bool UNPCAutonomyComponent::ValidateWaterStepForResume(FString& OutReason) const
 		}
 	}
 
-	UE_LOG(
-		LogTemp,
-		Log,
-		TEXT("[WaterResume] record=%s targetMoisture=%.1f driest=%s(%.1f)"),
-		*UnfinishedWaterPlantID,
-		Target ? Target->GetMoisture() : -1.0f,
-		Driest ? *Driest->PlantID : TEXT("-"),
-		Driest ? Driest->GetMoisture() : -1.0f);
+	if (bEmitLog)
+	{
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[WaterResume] record=%s targetMoisture=%.1f driest=%s(%.1f)"),
+			*PlantID,
+			Target ? Target->GetMoisture() : -1.0f,
+			Driest ? *Driest->PlantID : TEXT("-"),
+			Driest ? Driest->GetMoisture() : -1.0f);
+	}
 
 	if (!Target)
 	{
@@ -3105,13 +4031,16 @@ void UNPCAutonomyComponent::UpdateFastValidationDebugMessage()
 		}
 		Color = FColor::Green;
 	}
-	else if (ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended)
+	else if (!SuspendedPlans.IsEmpty())
 	{
+		const FNPCSuspendedPlan& SuspendedPlan = SuspendedPlans.Last();
 		Status = FString::Printf(
-			TEXT("plan suspended at %d/%d: %s"),
-			ActivePlan.CurrentStepIndex + 1,
-			ActivePlan.Steps.Num(),
-			*ActivePlan.Goal);
+			TEXT("%d plan(s) suspended; newest #%d at %d/%d: %s"),
+			SuspendedPlans.Num(),
+			SuspendedPlan.PlanID,
+			SuspendedPlan.Plan.CurrentStepIndex + 1,
+			SuspendedPlan.Plan.Steps.Num(),
+			*SuspendedPlan.Plan.Goal);
 		Color = FColor::Yellow;
 	}
 	else if (ActivePlan.Status == ENPCAutonomyPlanStatus::Active)
@@ -4881,7 +5810,7 @@ FString UNPCAutonomyComponent::BuildDecisionContextJson(const TArray<FString>& A
 	TSharedPtr<FJsonObject> NPCObject = MakeShared<FJsonObject>();
 	const FString NPCState = bActivityRunning ? TEXT("acting")
 		: (bDecisionPending || bAppraisalPending) ? TEXT("thinking")
-		: ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended ? TEXT("plan_suspended")
+		: !SuspendedPlans.IsEmpty() ? TEXT("plan_suspended")
 		: ActivePlan.Status == ENPCAutonomyPlanStatus::Active ? TEXT("plan_active")
 		: TEXT("idle");
 	NPCObject->SetStringField(TEXT("state"), NPCState);
@@ -5016,18 +5945,42 @@ FString UNPCAutonomyComponent::BuildDecisionContextJson(const TArray<FString>& A
 
 	TSharedPtr<FJsonObject> PlanObject = MakeShared<FJsonObject>();
 	PlanObject->SetStringField(TEXT("status"),
-		ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended ? TEXT("suspended")
+		!SuspendedPlans.IsEmpty() && ActivePlan.Status == ENPCAutonomyPlanStatus::None ? TEXT("suspended")
 		: ActivePlan.Status == ENPCAutonomyPlanStatus::Active ? TEXT("active")
 		: TEXT("none"));
-	PlanObject->SetStringField(TEXT("goal"), ActivePlan.Goal);
-	PlanObject->SetNumberField(TEXT("current_step_index"), ActivePlan.CurrentStepIndex);
+	const FNPCAutonomyPlan& DecisionContextPlan = ActivePlan.Status != ENPCAutonomyPlanStatus::None
+		? ActivePlan
+		: SuspendedPlans.IsEmpty() ? ActivePlan : SuspendedPlans.Last().Plan;
+	PlanObject->SetStringField(TEXT("goal"), DecisionContextPlan.Goal);
+	PlanObject->SetNumberField(TEXT("current_step_index"), DecisionContextPlan.CurrentStepIndex);
 	TArray<TSharedPtr<FJsonValue>> PlanStepValues;
-	for (const FString& Step : ActivePlan.Steps)
+	for (const FString& Step : DecisionContextPlan.Steps)
 	{
 		PlanStepValues.Add(MakeShared<FJsonValueString>(Step));
 	}
 	PlanObject->SetArrayField(TEXT("steps"), PlanStepValues);
 	Root->SetObjectField(TEXT("active_plan"), PlanObject);
+
+	TArray<TSharedPtr<FJsonValue>> SuspendedPlanValues;
+	for (const FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		FString GateReason;
+		const ENPCPlanGate Gate = EvaluateSuspendedPlanGate(SuspendedPlan, GateReason, false);
+		TSharedRef<FJsonObject> SuspendedObject = MakeShared<FJsonObject>();
+		SuspendedObject->SetNumberField(TEXT("id"), SuspendedPlan.PlanID);
+		SuspendedObject->SetStringField(TEXT("goal"), SuspendedPlan.Plan.Goal);
+		SuspendedObject->SetNumberField(TEXT("current_step_index"), SuspendedPlan.Plan.CurrentStepIndex);
+		SuspendedObject->SetStringField(
+			TEXT("current_step"),
+			SuspendedPlan.Plan.Steps.IsValidIndex(SuspendedPlan.Plan.CurrentStepIndex)
+				? SuspendedPlan.Plan.Steps[SuspendedPlan.Plan.CurrentStepIndex]
+				: FString());
+		SuspendedObject->SetStringField(TEXT("gate"), GetPlanGateName(Gate));
+		SuspendedObject->SetStringField(TEXT("gate_reason"), GateReason);
+		SuspendedObject->SetNumberField(TEXT("concern_score"), ComputeSuspendedPlanConcern(SuspendedPlan, nullptr));
+		SuspendedPlanValues.Add(MakeShared<FJsonValueObject>(SuspendedObject));
+	}
+	Root->SetArrayField(TEXT("suspended_plans"), SuspendedPlanValues);
 
 	TSharedPtr<FJsonObject> PlanningObject = MakeShared<FJsonObject>();
 	PlanningObject->SetNumberField(
@@ -5334,8 +6287,7 @@ bool UNPCAutonomyComponent::ParsePlanDecision(
 
 bool UNPCAutonomyComponent::TryStartCurrentPlanStep(bool bIsResume)
 {
-	if ((ActivePlan.Status != ENPCAutonomyPlanStatus::Active
-			&& ActivePlan.Status != ENPCAutonomyPlanStatus::Suspended)
+	if (ActivePlan.Status != ENPCAutonomyPlanStatus::Active
 		|| !ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
 	{
 		return false;
@@ -5355,27 +6307,59 @@ bool UNPCAutonomyComponent::TryStartCurrentPlanStep(bool bIsResume)
 		return false;
 	}
 
-	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
-	if (bIsResume)
+	if (bIsResume && bValidationFailNextResumeStart && PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
 	{
-		++TotalPlansResumed;
-		RecordPlanEvent(TEXT("plan_resumed"), StepID);
+		// Research validation only: one forced failure after the activity and hard-gate checks passed and before
+		// StartActivity. Consumed here; the caller handles it exactly like a real start failure.
+		bValidationFailNextResumeStart = false;
+		LastPlanStepFailureReason = TEXT("forced_validation_resume_start_failure");
 		UE_LOG(
 			LogTemp,
-			Log,
-			TEXT("[AutonomyPlan] resumed. Goal=%s Step=%d/%d Action=%s"),
-			*ActivePlan.Goal,
-			ActivePlan.CurrentStepIndex + 1,
-			ActivePlan.Steps.Num(),
-			*StepID);
+			Warning,
+			TEXT("[PlanPoolValidation] forced resume start failure consumed. plan_id=%d step=%s reason=%s"),
+			ActivePlanID,
+			*StepID,
+			*LastPlanStepFailureReason);
+		RecordPlanPoolValidationEvent(
+			TEXT("plan_pool_validation_fail_consumed"),
+			FString::Printf(TEXT("plan_id=%d step=%s"), ActivePlanID, *StepID));
+		return false;
 	}
 
+	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	const FString ResumedGoal = ActivePlan.Goal;
+	const int32 ResumedStepNumber = ActivePlan.CurrentStepIndex + 1;
+	const int32 ResumedStepTotal = ActivePlan.Steps.Num();
+	const int32 ResumedPlanID = ActivePlanID;
 	if (!StartActivity(*Activity, LastDecisionReason))
 	{
 		LastPlanStepFailureReason = FString::Printf(TEXT("%s:start_activity_failed"), *StepID);
 		return false;
 	}
 
+	if (bIsResume)
+	{
+		// Counted only now that the step has really started, so a failed attempt never looks like a resume.
+		++TotalPlansResumed;
+		if (ActivePlan.Status == ENPCAutonomyPlanStatus::Active && ActivePlanID == ResumedPlanID)
+		{
+			++ActivePlanResumeCount;
+		}
+		RecordPlanEvent(TEXT("plan_resumed"), StepID);
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[AutonomyPlan] resumed. Goal=%s Step=%d/%d Action=%s PlanID=%d ResumeCount=%d ResumeAttempt=%d"),
+			*ResumedGoal,
+			ResumedStepNumber,
+			ResumedStepTotal,
+			*StepID,
+			ResumedPlanID,
+			ActivePlanResumeCount,
+			ActivePlanResumeAttemptCount);
+	}
+
+	bActivePlanPendingResumeStart = false;
 	++TotalPlanStepsStarted;
 	return true;
 }
@@ -5463,10 +6447,14 @@ void UNPCAutonomyComponent::ClearActivePlan(const FString& Reason)
 			ActivePlan.Steps.Num());
 	}
 	ActivePlan = FNPCAutonomyPlan();
+	ActivePlanID = 0;
+	ActivePlanResumeCount = 0;
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+	bActivePlanPendingResumeStart = false;
 	UnfinishedWaterPlantID.Reset();
 	UnfinishedWaterSinceWorldTime = -1.0;
 	PlanSuspendedWorldTime = -1.0;
-	bSuspendedPlanReleased = false;
 	if (bReleasedExpressionOverlay)
 	{
 		ResetExpressionMorphs();
@@ -5485,70 +6473,7 @@ void UNPCAutonomyComponent::ClearActivePlan(const FString& Reason)
 
 bool UNPCAutonomyComponent::ShouldSuspendActivePlan(const FString& InterruptionReason) const
 {
-	if (ActivePlan.Status == ENPCAutonomyPlanStatus::None
-		|| InterruptionReason.Equals(TEXT("end_play"), ESearchCase::IgnoreCase)
-		|| InterruptionReason.Equals(TEXT("autonomy_disabled"), ESearchCase::IgnoreCase)
-		|| InterruptionReason.Equals(TEXT("world_state_changed"), ESearchCase::IgnoreCase))
-	{
-		return false;
-	}
-	if (InterruptionReason.Equals(TEXT("player_requested_social_seat"), ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-
-	// An interrupted watering pass whose plant still needs water is resumable, so it can be picked up again
-	// after the interaction (the pre-resume validity check decides whether it is still worth doing).
-	if (bActivityRunning
-		&& CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase)
-		&& BoundWaterPlant.IsValid()
-		&& BoundWaterPlant->NeedsWater())
-	{
-		return true;
-	}
-
-	if (bEnableConcernCompetition)
-	{
-		if (ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended)
-		{
-			// Already parked: a repeated interruption must not re-judge (and possibly discard) it; the resume
-			// check decides later.
-			return true;
-		}
-		// Score instead of fixed rules: commitment and remaining task steps feed the plan's concern score,
-		// and the plan is kept only while that score reaches the keep threshold.
-		FString Breakdown;
-		const float Score = ComputePlanConcern(&Breakdown);
-		UE_LOG(
-			LogTemp,
-			Log,
-			TEXT("[PlanCompetition] suspend check. Reason=%s Score=%.0f Keep>=%.0f (%s) -> %s"),
-			*InterruptionReason,
-			Score,
-			PlanKeepThreshold,
-			*Breakdown,
-			Score >= PlanKeepThreshold ? TEXT("keep") : TEXT("discard"));
-		return Score >= PlanKeepThreshold;
-	}
-
-	if (ActivePlan.Commitment.Equals(TEXT("medium"), ESearchCase::IgnoreCase))
-	{
-		return true;
-	}
-
-	if (!bResumeTaskPlansAfterService)
-	{
-		return false;
-	}
-	for (int32 StepIndex = ActivePlan.CurrentStepIndex; StepIndex < ActivePlan.Steps.Num(); ++StepIndex)
-	{
-		const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(ActivePlan.Steps[StepIndex]);
-		if (Activity && Activity->Category == ENPCAutonomyActivityCategory::Task)
-		{
-			return true;
-		}
-	}
-	return false;
+	return ShouldPersistActivePlan(InterruptionReason);
 }
 
 void UNPCAutonomyComponent::SuspendOrDiscardPlan(const FString& InterruptionReason)
@@ -5558,30 +6483,85 @@ void UNPCAutonomyComponent::SuspendOrDiscardPlan(const FString& InterruptionReas
 		return;
 	}
 
-	if (ShouldSuspendActivePlan(InterruptionReason))
+	++TotalPlanInterruptions;
+	if (ShouldPersistActivePlan(InterruptionReason))
 	{
-		if (ActivePlan.Status != ENPCAutonomyPlanStatus::Suspended)
+		FNPCSuspendedPlan SuspendedPlan;
+		SuspendedPlan.PlanID = ActivePlanID > 0 ? ActivePlanID : NextSuspendedPlanID++;
+		SuspendedPlan.Plan = ActivePlan;
+		SuspendedPlan.Plan.Status = ENPCAutonomyPlanStatus::Suspended;
+		SuspendedPlan.InterruptionReason = InterruptionReason;
+		SuspendedPlan.ResumeCount = ActivePlanResumeCount;
+		SuspendedPlan.ResumeAttemptCount = ActivePlanResumeAttemptCount;
+		SuspendedPlan.ResumeFailureCount = ActivePlanResumeFailureCount;
+		SuspendedPlan.UnfinishedWaterPlantID = UnfinishedWaterPlantID;
+		SuspendedPlan.UnfinishedWaterSinceWorldTime = UnfinishedWaterSinceWorldTime;
+		if (const UWorld* SuspendWorld = GetWorld())
 		{
-			ActivePlan.Status = ENPCAutonomyPlanStatus::Suspended;
-			++TotalPlanInterruptions;
-			if (const UWorld* SuspendWorld = GetWorld())
-			{
-				PlanSuspendedWorldTime = SuspendWorld->GetTimeSeconds();
-			}
-			RecordPlanEvent(TEXT("plan_suspended"), InterruptionReason);
-			UE_LOG(
-				LogTemp,
-				Log,
-				TEXT("[AutonomyPlan] suspended. Reason=%s Goal=%s Step=%d/%d"),
-				*InterruptionReason,
-				*ActivePlan.Goal,
-				ActivePlan.CurrentStepIndex + 1,
-				ActivePlan.Steps.Num());
+			SuspendedPlan.SuspendedAtWorldTime = SuspendWorld->GetTimeSeconds();
 		}
+		if (bActivityRunning
+			&& CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase)
+			&& BoundWaterPlant.IsValid()
+			&& BoundWaterPlant->NeedsWater())
+		{
+			SuspendedPlan.UnfinishedWaterPlantID = BoundWaterPlant->PlantID;
+			if (SuspendedPlan.UnfinishedWaterSinceWorldTime < 0.0)
+			{
+				SuspendedPlan.UnfinishedWaterSinceWorldTime = SuspendedPlan.SuspendedAtWorldTime;
+			}
+		}
+		SuspendedPlan.LastGate = ENPCPlanGate::Blocked;
+		SuspendedPlan.LastGateReason = InterruptionReason;
+		// The score depends on the pool (an unfinished watering record raises its plant's concern), so it is
+		// computed once after the plan is in the pool, and that single result is stored and logged.
+		const int32 StoredIndex = SuspendedPlans.Add(SuspendedPlan);
+		RefreshSuspendedPlanScore(SuspendedPlans[StoredIndex]);
+		SuspendedPlan = SuspendedPlans[StoredIndex];
+		RecordSuspendedPlanEvent(
+			TEXT("plan_pool_suspended"),
+			SuspendedPlan,
+			InterruptionReason,
+			SuspendedPlan.LastGate,
+			SuspendedPlan.LastConcernScore,
+			SuspendedPlan.LastConcernBreakdown);
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[PlanPool] suspended. plan_id=%d reason=%s goal=%s step=%d/%d plant=%s pool=%d score=%.0f breakdown=%s"),
+			SuspendedPlan.PlanID,
+			*InterruptionReason,
+			*SuspendedPlan.Plan.Goal,
+			SuspendedPlan.Plan.CurrentStepIndex + 1,
+			SuspendedPlan.Plan.Steps.Num(),
+			*SuspendedPlan.UnfinishedWaterPlantID,
+			SuspendedPlans.Num(),
+			SuspendedPlan.LastConcernScore,
+			*SuspendedPlan.LastConcernBreakdown);
+		ResetActivePlanAfterPooling();
+		EnforceSuspendedPlanCapacity();
 		return;
 	}
 
-	++TotalPlanInterruptions;
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("reason"), InterruptionReason);
+	Payload->SetStringField(TEXT("goal"), ActivePlan.Goal);
+	Payload->SetStringField(TEXT("commitment"), ActivePlan.Commitment);
+	bool bNonPersistentHasTask = false;
+	bool bNonPersistentHasPreference = false;
+	GetRemainingPlanStepCategories(ActivePlan, bNonPersistentHasTask, bNonPersistentHasPreference);
+	Payload->SetBoolField(TEXT("has_remaining_task"), bNonPersistentHasTask);
+	Payload->SetBoolField(TEXT("has_remaining_preference"), bNonPersistentHasPreference);
+	RecordResearchEvent(TEXT("plan_interrupted_nonpersistent"), Payload);
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[PlanPool] not kept. Reason=%s Goal=%s Commitment=%s RemainingTask=%d RemainingPreference=%d"),
+		*InterruptionReason,
+		*ActivePlan.Goal,
+		*ActivePlan.Commitment,
+		bNonPersistentHasTask ? 1 : 0,
+		bNonPersistentHasPreference ? 1 : 0);
 	ClearActivePlan(FString::Printf(TEXT("interrupted:%s"), *InterruptionReason));
 }
 
@@ -5599,10 +6579,30 @@ bool UNPCAutonomyComponent::StartActivity(
 	if (ActivityID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase)
 		&& !bSeatInvitationAcceptedForStart)
 	{
-		const FString SeatID = !ForcedSeatID.IsEmpty()
-			? ForcedSeatID
-			: FindAvailableSeatOppositePlayerID();
-		return !SeatID.IsEmpty() && BeginSeatInvitation(Activity, SeatID, Reason);
+		if (!HasFreshPlayerSeatConsent())
+		{
+			const FString SeatID = !ForcedSeatID.IsEmpty()
+				? ForcedSeatID
+				: FindAvailableSeatOppositePlayerID();
+			return !SeatID.IsEmpty() && BeginSeatInvitation(Activity, SeatID, Reason);
+		}
+
+		// The customer already invited her to sit: that invitation is the consent, so go straight to the seat
+		// instead of asking a second time.
+		const UWorld* ConsentWorld = GetWorld();
+		const double ConsentAgeSeconds = ConsentWorld
+			? FMath::Max(ConsentWorld->GetTimeSeconds() - PlayerSeatConsentGrantedWorldTime, 0.0)
+			: 0.0;
+		TSharedRef<FJsonObject> ConsentPayload = MakeShared<FJsonObject>();
+		ConsentPayload->SetStringField(TEXT("reason"), Reason);
+		ConsentPayload->SetNumberField(TEXT("consent_age_seconds"), ConsentAgeSeconds);
+		RecordResearchEvent(TEXT("seat_consent_reused"), ConsentPayload);
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[NPCSeatInvitation] permission question skipped; the customer already invited her. ConsentAge=%.1fs Reason=%s"),
+			ConsentAgeSeconds,
+			*Reason);
 	}
 
 	// Watering is bound to exactly one plant (reserved) before any state changes, so the walk, the
@@ -5762,6 +6762,11 @@ bool UNPCAutonomyComponent::StartActivity(
 			TEXT("[Autonomy] seat activity started. Activity=%s Seat=%s"),
 			*ActivityID,
 			*SeatID);
+		if (ActivityID.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase))
+		{
+			// One invitation gives one seating.
+			PlayerSeatConsentGrantedWorldTime = -1.0;
+		}
 		return true;
 	}
 
@@ -6086,6 +7091,7 @@ void UNPCAutonomyComponent::BeginSeatedConversationSession()
 	}
 
 	RuntimePhase = ENPCAutonomyRuntimePhase::SocialSeatSession;
+	bSeatedConversationSessionStarted = true;
 	SeatedConversationStartedWorldTime = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
 	RefreshSeatedConversationInactivityTimeout();
 	const bool bPlayPendingConversationPerformance = bSeatedConversationPerformancePending;
@@ -6099,14 +7105,14 @@ void UNPCAutonomyComponent::BeginSeatedConversationSession()
 	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
 	Payload->SetNumberField(TEXT("inactivity_timeout_seconds"), SeatedConversationInactivityTimeoutSeconds);
 	Payload->SetBoolField(TEXT("opening_performance_pending"), bPlayPendingConversationPerformance);
-	Payload->SetBoolField(TEXT("suspended_plan_waiting"), ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended);
+	Payload->SetBoolField(TEXT("suspended_plan_waiting"), !SuspendedPlans.IsEmpty());
 	RecordResearchEvent(TEXT("seated_conversation_session_started"), Payload);
 	UE_LOG(
 		LogTemp,
 		Log,
 		TEXT("[NPCSeat] persistent seated conversation started. Timeout=%.1fs SuspendedPlan=%s"),
 		SeatedConversationInactivityTimeoutSeconds,
-		ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended ? TEXT("true") : TEXT("false"));
+		SuspendedPlans.IsEmpty() ? TEXT("false") : TEXT("true"));
 }
 
 void UNPCAutonomyComponent::QueueSeatedConversationAnimation(bool bConversationPerformance)
@@ -6238,7 +7244,7 @@ void UNPCAutonomyComponent::BeginSeatedConversationExit(const FString& Reason, b
 		{
 			ActionQueueComponent->StopActionQueue();
 		}
-		const bool bPreserveSuspendedPlan = ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended;
+		const bool bPreserveSuspendedPlan = !SuspendedPlans.IsEmpty();
 		ResetSeatedConversationState();
 		FinishActivity(!bPreserveSuspendedPlan);
 		return;
@@ -6280,6 +7286,8 @@ void UNPCAutonomyComponent::CompleteSeatedConversationExit(bool bSuccess)
 {
 	const FString ExitReason = SeatedConversationExitReason;
 	const bool bWasInterrupted = bSeatedConversationExitWasInterrupted;
+	// Captured before ResetSeatedConversationState clears it.
+	const bool bSessionCompletedNormally = bSeatedConversationSessionStarted && !bWasInterrupted;
 	const double DurationSeconds = GetWorld()
 		? FMath::Max(GetWorld()->GetTimeSeconds() - SeatedConversationStartedWorldTime, 0.0)
 		: 0.0;
@@ -6297,8 +7305,9 @@ void UNPCAutonomyComponent::CompleteSeatedConversationExit(bool bSuccess)
 	Payload->SetStringField(TEXT("reason"), ExitReason);
 	Payload->SetBoolField(TEXT("interrupted"), bWasInterrupted);
 	Payload->SetBoolField(TEXT("exit_animation_succeeded"), bSuccess);
+	Payload->SetBoolField(TEXT("session_completed_normally"), bSessionCompletedNormally);
 	Payload->SetNumberField(TEXT("duration_seconds"), DurationSeconds);
-	Payload->SetBoolField(TEXT("plan_will_resume"), ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended);
+	Payload->SetBoolField(TEXT("plan_will_resume"), !SuspendedPlans.IsEmpty());
 	RecordResearchEvent(TEXT("seated_conversation_session_finished"), Payload);
 	UE_LOG(
 		LogTemp,
@@ -6307,15 +7316,16 @@ void UNPCAutonomyComponent::CompleteSeatedConversationExit(bool bSuccess)
 		*ExitReason,
 		DurationSeconds,
 		bSuccess ? TEXT("true") : TEXT("false"),
-		ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended ? TEXT("true") : TEXT("false"));
+		SuspendedPlans.IsEmpty() ? TEXT("false") : TEXT("true"));
 
-	const bool bPreserveSuspendedPlan = ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended;
+	const bool bPreserveSuspendedPlan = !SuspendedPlans.IsEmpty();
 	ResetSeatedConversationState();
-	FinishActivity(!bSuccess && !bPreserveSuspendedPlan);
+	FinishActivity(!bSuccess && !bPreserveSuspendedPlan && !bSessionCompletedNormally);
 }
 
 void UNPCAutonomyComponent::ResetSeatedConversationState()
 {
+	bSeatedConversationSessionStarted = false;
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(SeatedConversationOpeningTimerHandle);
@@ -6541,6 +7551,24 @@ void UNPCAutonomyComponent::FinishActivity(bool bInterrupted)
 		}
 		UE_LOG(LogTemp, Log, TEXT("[Ambient] completed. Activity=%s"), *FinishedActivityID);
 		ScheduleNextDecision(MinimumSecondsBetweenAmbientActivities);
+		return;
+	}
+
+	// Only the activity that is the plan's current step advances the plan. A seat activity the customer asked
+	// for directly can finish while an unrelated plan is waiting between steps; that plan must not lose a step.
+	const bool bFinishedUnrelatedActivity = ActivePlan.Status == ENPCAutonomyPlanStatus::Active
+		&& ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
+		&& !ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd().Equals(
+			FinishedActivityID, ESearchCase::IgnoreCase);
+	if (bFinishedUnrelatedActivity)
+	{
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[AutonomyPlan] finished activity is not the current plan step; plan not advanced. Activity=%s PlanStep=%s"),
+			*FinishedActivityID,
+			*ActivePlan.Steps[ActivePlan.CurrentStepIndex]);
+		ScheduleNextDecision(DelayAfterActivitySeconds);
 		return;
 	}
 
@@ -6824,7 +7852,10 @@ void UNPCAutonomyComponent::HandleInteractiveLLMRequestStarted()
 {
 	// A new utterance calls her attention back: an earlier release no longer applies.
 	// (LastPlayerSpeechWorldTime is updated by PreparePlayerSpeechStartle below.)
-	bSuspendedPlanReleased = false;
+	for (FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+	{
+		SuspendedPlan.bReleased = false;
+	}
 	if (ResearchLoggerComponent)
 	{
 		// One id per player utterance; every later event carries it until the next utterance.
@@ -7126,7 +8157,7 @@ void UNPCAutonomyComponent::HandleInteractiveReplyFinished()
 	{
 		LastInteractiveReplyFinishedWorldTime = World->GetTimeSeconds();
 	}
-	if (bSuspendedPlanReleased && ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended && !bActivityRunning)
+	if (HasReleasedSuspendedPlan() && !bActivityRunning)
 	{
 		// The reply that acknowledged the release has been spoken; go back to the plan now.
 		ScheduleNextDecision(1.0f);
@@ -7458,7 +8489,10 @@ void UNPCAutonomyComponent::HandleServiceStateChanged(ECafeServiceState NewState
 	{
 		bOrderWaitActive = bNowWaitingForOrder;
 		bOrderWaitNudgeSpoken = false;
-		bSuspendedPlanReleased = false;
+		for (FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
+		{
+			SuspendedPlan.bReleased = false;
+		}
 		const UWorld* World = GetWorld();
 		OrderWaitStartWorldTime = bNowWaitingForOrder && World ? World->GetTimeSeconds() : -1.0;
 	}
@@ -7483,7 +8517,7 @@ void UNPCAutonomyComponent::HandleServiceStateChanged(ECafeServiceState NewState
 	if (!bActivityRunning && !bDecisionPending)
 	{
 		ScheduleNextDecision(
-			ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended
+			!SuspendedPlans.IsEmpty()
 				? DelayAfterPlayerInteractionSeconds
 				: InitialIdleDelaySeconds);
 	}
@@ -7544,7 +8578,7 @@ void UNPCAutonomyComponent::HandleActionQueueFinished(bool bSuccess)
 		}
 		else
 		{
-			const bool bPreserveSuspendedPlan = ActivePlan.Status == ENPCAutonomyPlanStatus::Suspended;
+			const bool bPreserveSuspendedPlan = !SuspendedPlans.IsEmpty();
 			ResetSeatedConversationState();
 			FinishActivity(!bPreserveSuspendedPlan);
 		}
@@ -7738,6 +8772,10 @@ void UNPCAutonomyComponent::HandleAutonomyDecisionReceived(
 		return;
 	}
 
+	if (ActivePlan.Status != ENPCAutonomyPlanStatus::None)
+	{
+		SuspendOrDiscardPlan(TEXT("new_llm_plan"));
+	}
 	LastDecisionReason = Reason;
 	ActivePlan.Goal = Goal.IsEmpty() ? Reason : Goal;
 	ActivePlan.Steps = ValidatedSteps;
@@ -7745,6 +8783,11 @@ void UNPCAutonomyComponent::HandleAutonomyDecisionReceived(
 	ActivePlan.Commitment = Commitment;
 	ActivePlan.Trigger = LastDecisionTrigger;
 	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	ActivePlanID = NextSuspendedPlanID++;
+	ActivePlanResumeCount = 0;
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+	bActivePlanPendingResumeStart = false;
 	++TotalPlansCreated;
 	if (SurfaceThought.IsEmpty())
 	{

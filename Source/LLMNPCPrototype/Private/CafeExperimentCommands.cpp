@@ -44,6 +44,29 @@ namespace
 		return false;
 	}
 
+	// Plan-pool experiment output: one prefix for every line, printed only when a command runs (never per tick).
+	void PrintPlanPoolLines(const TArray<FString>& Lines, const TCHAR* Prefix = TEXT("PlanPoolExperiment"))
+	{
+		for (const FString& Line : Lines)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[%s] %s"), Prefix, *Line);
+		}
+		if (GEngine && !Lines.IsEmpty())
+		{
+			GEngine->AddOnScreenDebugMessage(-1, 10.0f, FColor::Cyan, FString::Printf(TEXT("[%s] %s"), Prefix, *Lines[0]));
+		}
+	}
+
+	UNPCAutonomyComponent* FindAutonomyForPlanPool()
+	{
+		UNPCAutonomyComponent* Autonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+		if (!Autonomy)
+		{
+			PrintPlanPoolLines({ TEXT("autonomy component not found (start PIE first)") });
+		}
+		return Autonomy;
+	}
+
 	UNPCDialogueUIControllerComponent* FindDialogueController(UWorld* World)
 	{
 		for (TObjectIterator<UNPCDialogueUIControllerComponent> It; It; ++It)
@@ -137,4 +160,176 @@ static FAutoConsoleCommandWithWorldAndArgs GCafeSayCommand(
 		}
 		PrintExperimentLine(FString::Printf(TEXT("say: %s"), *Text));
 		Controller->SubmitPlayerMessage(Text);
+	}));
+
+// --- Plan-pool experiment scenarios (research only). The commands hold no state: they find the autonomy
+// component and call its experiment interface, which reuses the production gates, scores and resolver. ---
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioListCommand(
+	TEXT("Cafe.PlanPool.Scenario.List"),
+	TEXT("Cafe.PlanPool.Scenario.List : list the built-in plan-pool experiment scenarios."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->ListPlanPoolExperimentScenarios(Lines);
+			PrintPlanPoolLines(Lines);
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioLoadCommand(
+	TEXT("Cafe.PlanPool.Scenario.Load"),
+	TEXT("Cafe.PlanPool.Scenario.Load <scenario_id> [seed] : inject a fixed suspended-plan pool and freeze autonomous resumption and planning."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
+		if (!Autonomy)
+		{
+			return;
+		}
+		if (Args.Num() < 1)
+		{
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Scenario.Load <scenario_id> [seed]") });
+			return;
+		}
+		int32 Seed = 0;
+		bool bSeedGiven = false;
+		if (Args.Num() >= 2)
+		{
+			if (!Args[1].IsNumeric())
+			{
+				PrintPlanPoolLines({ FString::Printf(TEXT("seed must be an integer, got '%s'"), *Args[1]) });
+				return;
+			}
+			Seed = FCString::Atoi(*Args[1]);
+			bSeedGiven = true;
+		}
+		TArray<FString> Lines;
+		Autonomy->LoadPlanPoolExperimentScenario(Args[0], Seed, bSeedGiven, Lines);
+		PrintPlanPoolLines(Lines);
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioShowCommand(
+	TEXT("Cafe.PlanPool.Scenario.Show"),
+	TEXT("Cafe.PlanPool.Scenario.Show : print the loaded scenario with current gates, scores and the local recommendation (read-only)."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->ShowPlanPoolExperiment(Lines);
+			PrintPlanPoolLines(Lines);
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResolveCommand(
+	TEXT("Cafe.PlanPool.Scenario.Resolve"),
+	TEXT("Cafe.PlanPool.Scenario.Resolve <local|llm|hybrid> [dryrun|execute] : resolve the injected pool. Only local is implemented."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
+		if (!Autonomy)
+		{
+			return;
+		}
+		const FString Method = Args.Num() >= 1 ? Args[0].TrimStartAndEnd().ToLower() : FString();
+		const FString Mode = Args.Num() >= 2 ? Args[1].TrimStartAndEnd().ToLower() : FString(TEXT("dryrun"));
+		if (Method == TEXT("llm") || Method == TEXT("hybrid"))
+		{
+			// Reserved for the next stage; never fall back to the local resolver silently.
+			PrintPlanPoolLines({ FString::Printf(TEXT("Not implemented: Resolve %s (only 'local' is available in this stage)"), *Method) });
+			return;
+		}
+		if (Method != TEXT("local") || (Mode != TEXT("dryrun") && Mode != TEXT("execute")))
+		{
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Scenario.Resolve local [dryrun|execute]   (llm, hybrid: not implemented)") });
+			return;
+		}
+		TArray<FString> Lines;
+		Autonomy->ResolvePlanPoolExperimentLocal(Mode == TEXT("execute"), Lines);
+		PrintPlanPoolLines(Lines);
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolFailNextResumeStartCommand(
+	TEXT("Cafe.PlanPool.Validation.FailNextResumeStart"),
+	TEXT("Cafe.PlanPool.Validation.FailNextResumeStart : research validation. With scenario resume_failure_single loaded, makes the next resume start fail once (forced_validation_resume_start_failure)."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->ArmValidationFailNextResumeStart(Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolInterruptFixtureCommand(
+	TEXT("Cafe.PlanPool.Validation.InterruptFixture"),
+	TEXT("Cafe.PlanPool.Validation.InterruptFixture <leisure|preference|task> : build a temporary medium plan and interrupt it through the production SuspendOrDiscardPlan path."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
+		if (!Autonomy)
+		{
+			return;
+		}
+		if (Args.Num() < 1)
+		{
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Validation.InterruptFixture <leisure|preference|task>") }, TEXT("PlanPoolValidation"));
+			return;
+		}
+		TArray<FString> Lines;
+		Autonomy->RunValidationInterruptFixture(Args[0], Lines);
+		PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolValidationResetCommand(
+	TEXT("Cafe.PlanPool.Validation.Reset"),
+	TEXT("Cafe.PlanPool.Validation.Reset : remove only validation-created plans, clear validation flags and unfreeze. Refused if the pool holds other plans."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->ResetPlanPoolValidation(Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolValidationRunAllCommand(
+	TEXT("Cafe.PlanPool.Validation.RunAll"),
+	TEXT("Cafe.PlanPool.Validation.RunAll : automated validation of forced resume failure (incl. 5 s cooldown) and the leisure/preference/task interrupt fixtures. Waits for an idle NPC; prints a PASS/FAIL summary to the log."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolValidationAuto(Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolValidationAbortAutoCommand(
+	TEXT("Cafe.PlanPool.Validation.AbortAuto"),
+	TEXT("Cafe.PlanPool.Validation.AbortAuto : stop the automated validation run and clean up scenario / validation state."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			Autonomy->AbortPlanPoolValidationAuto(TEXT("user_command"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResetCommand(
+	TEXT("Cafe.PlanPool.Scenario.Reset"),
+	TEXT("Cafe.PlanPool.Scenario.Reset : remove only the injected plans, restore what the injector changed and unfreeze."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->ResetPlanPoolExperiment(Lines);
+			PrintPlanPoolLines(Lines);
+		}
 	}));

@@ -2519,6 +2519,16 @@ void ULLMClient::OnStrategyResponseReceived(
 		StrategyRoot,
 		TEXT("decision"),
 		TEXT("")).TrimStartAndEnd();
+	// Structured consent signal: the model judged that the customer asked Sumiha to sit with them. Recording it
+	// lets the seat flow skip its own permission question afterwards, even when the seat action itself cannot
+	// start in this reply (for example the customer is not seated yet). No phrase matching is involved.
+	if (RequestedDecision.Equals(TEXT("sit_opposite_player"), ESearchCase::IgnoreCase))
+	{
+		if (UNPCAutonomyComponent* ConsentAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent())
+		{
+			ConsentAutonomy->GrantPlayerSeatConsent(TEXT("strategy_decision"));
+		}
+	}
 	if (UNPCAutonomyComponent* Autonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
 		Autonomy
 		&& Autonomy->IsSeatedConversationActive()

@@ -56,6 +56,6 @@ plan within the options the gate allows, may override the scores, and every over
 out-of-range or failed LLM answer falls back to the local default. The LLM call is skipped only when
 there is a single ready plan and the local default is also "resume". The pool has a small fixed capacity.
 
-Status: accepted design, not yet implemented. The current code still resolves a single suspended plan
-locally (`ResolvePlanCompetition`). Implementation starts after the canonical-state PIE regression is
-complete.
+Status: partially implemented. The three-entry pool, per-plan feasibility gates, concern evidence, temporary
+local resolver, scenario injector and validation helpers are implemented and PIE-tested. Normal play still uses
+the temporary local resolver. LLM / hybrid arbitration and its fallback / override logging are not implemented.

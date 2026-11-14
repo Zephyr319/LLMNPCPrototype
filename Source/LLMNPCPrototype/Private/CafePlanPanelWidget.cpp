@@ -197,6 +197,78 @@ void UCafePlanPanelWidget::RefreshContent()
 		AddLine(FString::Printf(TEXT("上次步骤失败: %s"), *Data.LastFailureReason), Orange);
 	}
 
+	if (!Data.ExperimentScenarioId.IsEmpty())
+	{
+		AddLine(
+			FString::Printf(
+				TEXT("Experiment: %s    Seed: %d    Frozen: %s    Injected Plans: %d%s"),
+				*Data.ExperimentScenarioId,
+				Data.ExperimentSeed,
+				Data.bExperimentFrozen ? TEXT("Yes") : TEXT("No"),
+				Data.ExperimentInjectedPlanCount,
+				Data.bExperimentExecuted ? TEXT("    (executed)") : TEXT("")),
+			Orange,
+			15,
+			12.0f);
+	}
+	AddLine(
+		FString::Printf(
+			TEXT("挂起计划池    %d / %d"),
+			Data.SuspendedPlans.Num(),
+			Data.MaxSuspendedPlans),
+		Cyan,
+		18,
+		12.0f);
+	if (Data.SuspendedPlans.IsEmpty())
+	{
+		AddLine(TEXT("  （没有挂起计划）"), Dim);
+	}
+	for (const FNPCSuspendedPlanPanelData& Plan : Data.SuspendedPlans)
+	{
+		const FString GateName = Plan.Gate == ENPCPlanGate::Invalid ? TEXT("失效")
+			: Plan.Gate == ENPCPlanGate::Blocked ? TEXT("被阻挡")
+			: Plan.Gate == ENPCPlanGate::StepsBroken ? TEXT("步骤失效")
+			: TEXT("可恢复");
+		const FLinearColor PlanColor = Plan.Gate == ENPCPlanGate::Ready
+			? Green
+			: Plan.Gate == ENPCPlanGate::Invalid ? Orange : Yellow;
+		const FString OutcomeName = Plan.LastOutcome == ENPCPlanOutcome::Resume ? TEXT("恢复")
+			: Plan.LastOutcome == ENPCPlanOutcome::Abandon ? TEXT("放弃")
+			: Plan.LastOutcome == ENPCPlanOutcome::Replan ? TEXT("重规划")
+			: TEXT("保留");
+		AddLine(
+			FString::Printf(
+				TEXT("  %s#%d  %s  [%s]  %.0f  → %s%s"),
+				Plan.bInjectedByExperiment ? TEXT("[实验] ") : TEXT(""),
+				Plan.PlanID,
+				*Plan.Goal,
+				*GateName,
+				Plan.ConcernScore,
+				*OutcomeName,
+				Plan.bReleased ? TEXT("  [已放行]") : TEXT("")),
+			PlanColor);
+		FString RetryText;
+		if (Plan.ResumeFailureCount > 0)
+		{
+			RetryText = Plan.RetrySecondsRemaining > 0.0f
+				? FString::Printf(
+					TEXT("    恢复失败 %d 次，%.0f 秒后重试"),
+					Plan.ResumeFailureCount,
+					Plan.RetrySecondsRemaining)
+				: FString::Printf(TEXT("    恢复失败 %d 次"), Plan.ResumeFailureCount);
+		}
+		AddLine(
+			FString::Printf(
+				TEXT("      当前: %s    中断: %s    判定: %s    已恢复 %d 次%s"),
+				Plan.CurrentStep.IsEmpty() ? TEXT("-") : *Plan.CurrentStep,
+				*Plan.InterruptionReason,
+				*Plan.GateReason,
+				Plan.ResumeCount,
+				*RetryText),
+			Dim,
+			13);
+	}
+
 	AddLine(
 		FString::Printf(TEXT("挂念    压力 %.0f / 触发线 %.0f"), Data.Pressure, Data.TriggerPressure),
 		Cyan,
