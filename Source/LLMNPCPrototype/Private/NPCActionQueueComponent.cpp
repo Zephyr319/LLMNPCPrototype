@@ -344,6 +344,36 @@ bool UNPCActionQueueComponent::IsPlayingQueuedAnimation(const UAnimSequenceBase*
 	return Animation && HasActiveQueuedAnimation() && CurrentAction.Animation == Animation;
 }
 
+float UNPCActionQueueComponent::GetAutonomyWorkProgress() const
+{
+	if (!bIsRunningQueue)
+	{
+		return 0.0f;
+	}
+	if (bAutonomyWorkCompleted)
+	{
+		return 1.0f;
+	}
+	if (!CurrentAction.bTracksAutonomyWork)
+	{
+		return 0.0f;
+	}
+	if (HasActiveQueuedAnimation() && CurrentAction.Animation && CurrentAction.Animation->GetPlayLength() > KINDA_SMALL_NUMBER)
+	{
+		return FMath::Clamp(
+			ActiveQueuedAnimationInstance->Montage_GetPosition(ActiveQueuedAnimationMontage) / CurrentAction.Animation->GetPlayLength(),
+			0.0f, 1.0f);
+	}
+	if (CurrentAction.ActionType == ENPCQueuedActionType::Wait && CurrentAction.WaitSeconds > KINDA_SMALL_NUMBER)
+	{
+		if (const UWorld* World = GetWorld())
+		{
+			return FMath::Clamp(World->GetTimerManager().GetTimerElapsed(WaitTimerHandle) / CurrentAction.WaitSeconds, 0.0f, 1.0f);
+		}
+	}
+	return 0.0f;
+}
+
 void UNPCActionQueueComponent::EnqueueMoveToTableID(const FString& TableID)
 {
 	FNPCQueuedAction Action;
@@ -410,6 +440,20 @@ void UNPCActionQueueComponent::EnqueueAnimation(UAnimSequenceBase* Animation, FN
 	Action.AnimationLoopCount = 1;
 	Action.WaitSeconds = FMath::Max(FallbackSeconds, 0.1f);
 	EnqueueAction(Action);
+}
+
+void UNPCActionQueueComponent::EnqueueAutonomyWork(
+	UAnimSequenceBase* Animation, FName SlotName, float PlayRate, float FallbackSeconds)
+{
+	if (Animation)
+	{
+		EnqueueAnimation(Animation, SlotName, PlayRate, FallbackSeconds);
+	}
+	else
+	{
+		EnqueueWait(FallbackSeconds);
+	}
+	ActionQueue.Last().bTracksAutonomyWork = true;
 }
 
 void UNPCActionQueueComponent::EnqueueLoopedAnimation(
@@ -550,6 +594,7 @@ void UNPCActionQueueComponent::StartActionQueue()
 	bIsRunningQueue = true;
 	bWaitingForMove = false;
 	bCurrentQueueHadFailure = false;
+	bAutonomyWorkCompleted = false;
 	PrintDebugMessage(TEXT("NPC action queue started"), FColor::Green);
 	ExecuteNextQueuedAction();
 }
@@ -2385,6 +2430,10 @@ void UNPCActionQueueComponent::ExecuteSeatAction()
 
 void UNPCActionQueueComponent::CompleteCurrentAction(bool bSuccess, const FString& FailureReason)
 {
+	if (CurrentAction.bTracksAutonomyWork && bSuccess)
+	{
+		bAutonomyWorkCompleted = true;
+	}
 	const bool bFailedPendingOrderReturn =
 		!bSuccess
 		&& bPendingOrderFulfillment

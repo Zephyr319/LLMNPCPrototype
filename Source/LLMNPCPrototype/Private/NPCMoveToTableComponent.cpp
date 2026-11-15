@@ -13,6 +13,8 @@
 #include "Kismet/GameplayStatics.h"
 #include "NPCActionQueueComponent.h"
 #include "NPCFoodCarryComponent.h"
+#include "NavigationPath.h"
+#include "NavigationSystem.h"
 #include "TableMarkerActor.h"
 #include "UObject/UnrealType.h"
 #include "WaterablePlantActor.h"
@@ -1937,39 +1939,19 @@ bool UNPCMoveToTableComponent::ProjectLocationToNavigation(AActor* Owner, const 
 		return false;
 	}
 
-	UClass* NavigationSystemClass = LoadObject<UClass>(nullptr, TEXT("/Script/NavigationSystem.NavigationSystemV1"));
-	if (!NavigationSystemClass)
+	UNavigationSystemV1* NavigationSystem = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (!NavigationSystem)
 	{
 		return false;
 	}
 
-	UFunction* ProjectFunction = NavigationSystemClass->FindFunctionByName(TEXT("K2_ProjectPointToNavigation"));
-	UObject* NavigationSystemDefaultObject = NavigationSystemClass->GetDefaultObject();
-	if (!ProjectFunction || !NavigationSystemDefaultObject)
+	FNavLocation ProjectedLocation;
+	if (NavigationSystem->ProjectPointToNavigation(
+		InLocation,
+		ProjectedLocation,
+		FVector(200.0f, 200.0f, 400.0f)))
 	{
-		return false;
-	}
-
-	struct FProjectPointToNavigationParams
-	{
-		UObject* WorldContextObject = nullptr;
-		FVector Point = FVector::ZeroVector;
-		FVector ProjectedLocation = FVector::ZeroVector;
-		UObject* NavData = nullptr;
-		UClass* FilterClass = nullptr;
-		FVector QueryExtent = FVector(200.0f, 200.0f, 400.0f);
-		bool ReturnValue = false;
-	};
-
-	FProjectPointToNavigationParams ProjectParams;
-	ProjectParams.WorldContextObject = World;
-	ProjectParams.Point = InLocation;
-	ProjectParams.ProjectedLocation = InLocation;
-	NavigationSystemDefaultObject->ProcessEvent(ProjectFunction, &ProjectParams);
-
-	if (ProjectParams.ReturnValue)
-	{
-		OutLocation = ProjectParams.ProjectedLocation;
+		OutLocation = ProjectedLocation.Location;
 		return true;
 	}
 
@@ -1998,83 +1980,27 @@ bool UNPCMoveToTableComponent::FindNavigationPathToLocation(AActor* Owner, const
 		return false;
 	}
 
-	UClass* NavigationSystemClass = LoadObject<UClass>(nullptr, TEXT("/Script/NavigationSystem.NavigationSystemV1"));
-	if (!NavigationSystemClass)
-	{
-		return false;
-	}
-
-	UFunction* FindPathFunction = NavigationSystemClass->FindFunctionByName(TEXT("FindPathToLocationSynchronously"));
-	UObject* NavigationSystemDefaultObject = NavigationSystemClass->GetDefaultObject();
-	if (!FindPathFunction || !NavigationSystemDefaultObject)
-	{
-		return false;
-	}
-
-	struct FFindPathToLocationSynchronouslyParams
-	{
-		UObject* WorldContextObject = nullptr;
-		FVector PathStart = FVector::ZeroVector;
-		FVector PathEnd = FVector::ZeroVector;
-		AActor* PathfindingContext = nullptr;
-		UClass* FilterClass = nullptr;
-		UObject* ReturnValue = nullptr;
-	};
-
-	FFindPathToLocationSynchronouslyParams FindPathParams;
-	FindPathParams.WorldContextObject = World;
-	FindPathParams.PathStart = Owner->GetActorLocation();
-	FindPathParams.PathEnd = InTargetLocation;
-	FindPathParams.PathfindingContext = Owner;
-	NavigationSystemDefaultObject->ProcessEvent(FindPathFunction, &FindPathParams);
-
-	UObject* NavigationPath = FindPathParams.ReturnValue;
-	if (!NavigationPath)
-	{
-		return false;
-	}
-
-	UFunction* IsValidFunction = NavigationPath->FindFunction(TEXT("IsValid"));
-	if (!IsValidFunction)
-	{
-		return false;
-	}
-
-	struct FNavigationPathIsValidParams
-	{
-		bool ReturnValue = false;
-	};
-
-	FNavigationPathIsValidParams IsValidParams;
-	NavigationPath->ProcessEvent(IsValidFunction, &IsValidParams);
-	if (!IsValidParams.ReturnValue)
-	{
-		return false;
-	}
-
-	const FArrayProperty* PathPointsProperty = FindFProperty<FArrayProperty>(NavigationPath->GetClass(), TEXT("PathPoints"));
-	if (!PathPointsProperty)
-	{
-		return false;
-	}
-
-	const TArray<FVector>* PathPoints = PathPointsProperty->ContainerPtrToValuePtr<TArray<FVector>>(NavigationPath);
-	if (!PathPoints || PathPoints->Num() <= 1)
+	UNavigationPath* NavigationPath = UNavigationSystemV1::FindPathToLocationSynchronously(
+		World,
+		Owner->GetActorLocation(),
+		InTargetLocation,
+		Owner);
+	if (!NavigationPath || !NavigationPath->IsValid() || NavigationPath->PathPoints.Num() <= 1)
 	{
 		return false;
 	}
 
 	if (OutPathPoints)
 	{
-		*OutPathPoints = *PathPoints;
+		*OutPathPoints = NavigationPath->PathPoints;
 	}
 
 	if (OutPathLength)
 	{
 		float PathLength = 0.0f;
-		for (int32 Index = 1; Index < PathPoints->Num(); ++Index)
+		for (int32 Index = 1; Index < NavigationPath->PathPoints.Num(); ++Index)
 		{
-			PathLength += FVector::Dist((*PathPoints)[Index - 1], (*PathPoints)[Index]);
+			PathLength += FVector::Dist(NavigationPath->PathPoints[Index - 1], NavigationPath->PathPoints[Index]);
 		}
 		*OutPathLength = PathLength;
 	}

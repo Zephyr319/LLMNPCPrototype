@@ -7,6 +7,7 @@
 #include "Components/ActorComponent.h"
 #include "NPCAutonomyTypes.h"
 #include "NPCMemoryTypes.h"
+#include "NPCEmotionTypes.h"
 #include "NPCAutonomyComponent.generated.h"
 
 class ULLMClient;
@@ -19,6 +20,15 @@ class UNPCResearchLoggerComponent;
 class UAnimSequenceBase;
 class AWaterablePlantActor;
 struct FCafeWorldSnapshot;
+
+enum class EPlanPoolValidationRun : uint8
+{
+	Regression,
+	Continuity,
+	SimulatedInterruptions,
+	PlayerInterruptions,
+	Comparison
+};
 
 enum class ENPCAutonomyRuntimePhase : uint8
 {
@@ -129,6 +139,204 @@ struct FNPCPlanPoolLocalDecision
 	float RivalScore = 0.0f;
 	FString Recommendation;
 	TArray<FNPCPlanPoolCandidateResult> Candidates;
+};
+
+// Everything captured when a plan-pool arbitration request is sent (D-009 research dry-run). The response is only
+// accepted if the scenario, the pool fingerprint and every candidate gate are still the same.
+struct FNPCPlanArbitrationRequest
+{
+	int32 RequestId = 0;
+	// "llm" (gates only) or "hybrid" (gates + scores + local default).
+	FString Mode;
+	// false = research dry-run, true = apply the validated whole-pool result to the loaded experiment scenario.
+	bool bExecute = false;
+	bool bScoresProvided = false;
+	// "llm_api" or "injected:<kind>" (synthetic response for validation tests, no network).
+	FString Source;
+	FString ScenarioId;
+	FString ScenarioVersion;
+	int32 Seed = 0;
+	double ScenarioLoadedWorldTime = -1.0;
+	FString PoolFingerprint;
+	TArray<int32> CandidateOrder;
+	TMap<int32, ENPCPlanGate> Gates;
+	TMap<int32, float> Scores;
+	FNPCPlanPoolLocalDecision LocalDecision;
+	double SentPlatformSeconds = 0.0;
+	double SentWorldTime = 0.0;
+	FString Model;
+	FString ContextJson;
+};
+
+// One validated final outcome. This is built only after transport / JSON / gate validation and is then either
+// logged (dry-run) or passed as a complete set to the experiment-only execute preflight.
+struct FNPCPlanArbitrationFinalDecision
+{
+	int32 PlanID = 0;
+	ENPCPlanGate Gate = ENPCPlanGate::Blocked;
+	ENPCPlanOutcome Outcome = ENPCPlanOutcome::KeepSuspended;
+	FString Source;
+	FString Reason;
+};
+
+// Result of applying a complete arbitration answer. Preflight cancellation never mutates the pool.
+struct FNPCPlanArbitrationExecutionResult
+{
+	bool bApplied = false;
+	bool bCancelled = false;
+	FString Reason;
+	int32 ResumePlanID = 0;
+	bool bResumeStarted = false;
+	bool bResumeFailed = false;
+	int32 AbandonedCount = 0;
+	int32 KeptCount = 0;
+};
+
+// Outcome of the last processed arbitration (read by the automated test run; logging only).
+// Per-plan result of one processed arbitration (local default, what the model said, what was finally used).
+struct FNPCPlanArbitrationPlanOutcome
+{
+	int32 PlanID = 0;
+	FString Goal;
+	FString Gate;
+	float Score = 0.0f;
+	FString Local;
+	// Outcome parsed from the model answer even when the whole answer was rejected; "-" if none.
+	FString ModelRaw;
+	FString Final;
+	FString Source;
+};
+
+struct FNPCPlanArbitrationResult
+{
+	int32 RequestId = 0;
+	FString ScenarioId;
+	int32 Seed = 0;
+	FString Model;
+	// The exact context JSON that was sent (or would have been sent) and the raw model content / error.
+	FString ContextJson;
+	FString RawContent;
+	bool bTransportOk = false;
+	TArray<FNPCPlanArbitrationPlanOutcome> PlanOutcomes;
+	FString Mode;
+	FString Source;
+	bool bFallback = false;
+	FString FallbackReason;
+	int32 LocalResumeID = 0;
+	int32 FinalResumeID = 0;
+	bool bOverrides = false;
+	FString OverrideText;
+	bool bPoolUnchanged = false;
+	int32 PlansTotal = 0;
+	int32 PlansWithFinal = 0;
+	bool bInvalidAllAbandoned = true;
+	bool bFinalResumeIsReady = true;
+	// A final outcome outside its gate's allowed set (must never happen; fallback restores the local default).
+	bool bFinalOutsideGate = false;
+	int32 PromptTokens = 0;
+	int32 CompletionTokens = 0;
+	double LatencyMs = 0.0;
+	FString Summary;
+	bool bExecuteRequested = false;
+	bool bExecutionApplied = false;
+	bool bExecutionCancelled = false;
+	FString ExecutionReason;
+	int32 AppliedResumeID = 0;
+	bool bResumeStarted = false;
+	bool bResumeFailed = false;
+	int32 AppliedAbandonCount = 0;
+	int32 AppliedKeepCount = 0;
+};
+
+// Context values that are not part of the plan pool (world / NPC). An arbitration batch captures them once so every
+// request of the batch carries identical values; otherwise they are read live.
+struct FNPCPlanArbitrationContextBasis
+{
+	bool bValid = false;
+	FString ServicePhase = TEXT("unknown");
+	FString PlayerPose = TEXT("unknown");
+	FString Emotion;
+	bool bEmotionValues = false;
+	float Valence = 0.0f;
+	float Arousal = 0.0f;
+	float Mood = 0.0f;
+	int32 Energy = 0;
+	int32 Boredom = 0;
+	int32 TaskPressure = 0;
+};
+
+// One step of Cafe.PlanPool.Arbitration.Batch: 0 load, 1 local record, 2 model dry-run, 3 reset.
+struct FNPCPlanArbitrationBatchStep
+{
+	int32 Kind = 0;
+	FString Scenario;
+	int32 Replicate = 0;
+	bool bHybrid = false;
+	bool bInjectOfflineFallback = false;
+};
+
+// One row of the batch detail CSV (one model request, or one local reference per scenario).
+struct FNPCPlanArbitrationBatchRow
+{
+	int32 Replicate = 0;
+	FString Scenario;
+	FString Utterance;
+	FString Mode;
+	int32 Seed = 0;
+	FString CandidateOrder;
+	FString Model;
+	FString Source;
+	int32 RequestId = 0;
+	double LatencyMs = 0.0;
+	int32 PromptTokens = 0;
+	int32 CompletionTokens = 0;
+	int32 LocalResumeID = 0;
+	bool bTransportOk = false;
+	// true only when the model answer itself passed validation and was used (never for a fallback).
+	bool bModelValid = false;
+	bool bFallback = false;
+	FString FallbackReason;
+	// Batch-level reason when no result could be recorded normally (wait timeout, abort).
+	FString CancelReason;
+	int32 FinalResumeID = 0;
+	bool bOverrides = false;
+	bool bInputMatchVariants = false;
+	bool bInputMatchModes = false;
+	bool bInputMatchOrder = false;
+	uint32 VariantInputHash = 0;
+	uint32 CrossInputHash = 0;
+	TArray<FNPCPlanArbitrationPlanOutcome> Plans;
+	FString Raw;
+	FString Summary;
+};
+
+// One step of Cafe.PlanPool.Arbitration.RunAll.
+struct FNPCPlanArbitrationAutoStep
+{
+	// 0 load, 1 local dry-run, 2 model dry-run, 3 inject, 5 check unchanged,
+	// 6 stale test (resets the scenario), 7 reset, 8 allowed-outcomes check of the real context JSON.
+	int32 Kind = 0;
+	FString Scenario;
+	FString Arg;
+	bool bHybrid = false;
+	bool bExpectFallback = false;
+};
+
+// One isolated mutating check in Cafe.PlanPool.Arbitration.RunExecuteAll.
+struct FNPCPlanArbitrationExecuteAutoStep
+{
+	FString Name;
+	FString Scenario;
+	FString InjectKind;
+	bool bHybrid = false;
+	bool bArmResumeFailure = false;
+	bool bExpectFallback = false;
+	bool bExpectReplanCancel = false;
+	bool bExpectStaleCancel = false;
+	bool bExpectResumeFailure = false;
+	bool bExpectResume = false;
+	int32 ExpectedAbandonCount = -1;
+	int32 ExpectedKeepCount = -1;
 };
 
 // Read-only view of the plan state for the hotkey UI panel (see UCafePlanPanelWidget).
@@ -749,11 +957,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Concern Competition", meta = (ClampMin = "0.0"))
 	float PlanTaskStepBonus = 15.0f;
 
-	// Share of the target plant's own concern that adds to the score of a watering plan.
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Concern Competition", meta = (ClampMin = "0.0"))
+	// Retained for existing Blueprint references; no longer used for plan scoring.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Concern Competition", meta = (DeprecatedProperty, DeprecationMessage = "Plan concern now uses action progress. This weight has no effect."))
 	float PlanWaterConcernWeight = 0.5f;
 
-	// The commitment part of the score halves every this many seconds spent suspended.
+	// Maximum bonus for the recorded progress of the interrupted step.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Concern Competition", meta = (ClampMin = "0.0"))
+	float PlanProgressBonus = 20.0f;
+
+	// The entire plan concern score halves every this many seconds spent suspended.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Concern Competition", meta = (ClampMin = "1.0"))
 	float PlanConcernHalfLifeSeconds = 300.0f;
 
@@ -803,9 +1015,27 @@ public:
 	bool RunValidationInterruptFixture(const FString& Kind, TArray<FString>& OutLines);
 	bool ResetPlanPoolValidation(TArray<FString>& OutLines);
 	bool IsPlanPoolValidationFrozen() const { return bPlanPoolValidationFrozen; }
+	// LLM / hybrid arbitration of the loaded experiment pool (NPCAutonomyPlanPoolArbitration.cpp).
+	// InjectKind empty = real model request; otherwise a synthetic response goes through the same validation.
+	bool StartPlanPoolArbitration(bool bHybrid, bool bExecute, const FString& InjectKind, TArray<FString>& OutLines);
+	// Cafe.PlanPool.Arbitration.Batch / AbortBatch (research set only, dry-run, serial).
+	bool StartPlanPoolArbitrationBatch(const FString& Target, int32 Replicates, const FString& ModeArg, bool bOffline, TArray<FString>& OutLines);
+	void AbortPlanPoolArbitrationBatch(const TCHAR* Reason);
+	bool IsPlanArbitrationBatchRunning() const { return bPlanArbitrationBatchRunning; }
+	bool StartPlanPoolArbitrationDryRun(bool bHybrid, const FString& InjectKind, TArray<FString>& OutLines);
+	// Automated run of every arbitration dry-run check over all scenarios (Cafe.PlanPool.Arbitration.RunAll / AbortAuto).
+	bool StartPlanPoolArbitrationAuto(TArray<FString>& OutLines);
+	void AbortPlanPoolArbitrationAuto(const TCHAR* Reason);
+	// Independent mutating regression. Every check reloads its scenario before executing.
+	bool StartPlanPoolArbitrationExecuteAuto(TArray<FString>& OutLines);
+	void AbortPlanPoolArbitrationExecuteAuto(const TCHAR* Reason);
 	// Automated run of the whole validation sequence (Cafe.PlanPool.Validation.RunAll / AbortAuto).
-	bool StartPlanPoolValidationAuto(TArray<FString>& OutLines);
+	bool StartPlanPoolValidationAuto(TArray<FString>& OutLines, EPlanPoolValidationRun Run = EPlanPoolValidationRun::Regression);
+	bool StartPlanPoolContinuityComparison(
+		const FString& Method, bool bCompareSupplies, bool bCancel, int32 FormalReplicate,
+		const FString& Injection, TArray<FString>& OutLines);
 	void AbortPlanPoolValidationAuto(const TCHAR* Reason);
+	bool IsPlanPoolContinuityValidationRunning() const { return bPlanPoolValidationAutoRunning && PlanPoolValidationRun != EPlanPoolValidationRun::Regression; }
 
 	UFUNCTION(BlueprintCallable, Category = "NPC Autonomy|Seat|Validation")
 	bool ForceSeatInvitationForValidation();
@@ -1006,8 +1236,8 @@ private:
 	float ComputePlanConcern(
 		const FNPCAutonomyPlan& Plan,
 		double SuspendedAtWorldTime,
-		const FString& PlanUnfinishedWaterPlantID,
 		FString* OutBreakdown) const;
+	void CaptureInterruptedStepProgress(FNPCAutonomyPlan& Plan) const;
 	float ComputeSuspendedPlanConcern(const FNPCSuspendedPlan& SuspendedPlan, FString* OutBreakdown) const;
 	FString GetPlanPlantID(const FNPCAutonomyPlan& Plan, const FString& PlanUnfinishedWaterPlantID) const;
 	bool ResolvePlanCompetition(FString& OutDropReason) const;
@@ -1029,6 +1259,7 @@ private:
 	// experiment dry-run); ApplyPlanPoolLocalDecision executes one computed decision through the production path.
 	void ComputePlanPoolLocalDecision(FNPCPlanPoolLocalDecision& OutDecision) const;
 	bool ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDecision& Decision);
+	bool ResumeSuspendedPlanByID(int32 PlanID, const TCHAR* SelectionReason, FString& OutFailureReason);
 	int32 FindSuspendedPlanIndexByID(int32 PlanID) const;
 
 	// --- Plan-pool experiment state (not a second world-state table: only bookkeeping of what was injected and
@@ -1047,8 +1278,45 @@ private:
 	TArray<FString> PlanPoolExperimentClearedCooldownIDs;
 	float PlanPoolExperimentSavedDecayScale = 1.0f;
 	bool bPlanPoolExperimentChangedDecayScale = false;
+	bool bPlanPoolContinuityProfileActive = false;
+	FNPCAutonomyMotiveState PlanPoolContinuitySavedMotives;
+	FNPCAutonomyResourceState PlanPoolContinuitySavedResources;
+	FNPCEmotionState PlanPoolContinuitySavedEmotion;
+	TMap<int32, FString> PlanPoolExperimentCompletedGoals;
+	void ApplyPlanPoolContinuityProfile();
 	void RestorePlanPoolExperimentWorldChanges(TArray<FString>& OutLines);
 	void ClearPlanPoolExperimentState();
+	// Research scenario sets (NPCAutonomyPlanPoolExperiment.cpp).
+	void GetPlanPoolScenarioSet(const FString& SetId, TArray<FString>& OutScenarioIds, FString& OutSetVersion) const;
+	bool GetPlanPoolScenarioInfo(const FString& ScenarioId, FString& OutSetId, FString& OutSetVersion, FString& OutUtterance) const;
+	// Time used for suspended-plan concern scores: the world time, or the load instant during an arbitration batch.
+	double PlanPoolScoringPinnedWorldTime = -1.0;
+	double GetPlanPoolScoringWorldTime() const;
+	void CapturePlanArbitrationContextBasis(FNPCPlanArbitrationContextBasis& OutBasis, FCafeWorldSnapshot* OutSnapshot = nullptr) const;
+
+	// --- Arbitration batch (research, dry-run only; NPCAutonomyPlanPoolArbitration.cpp) ---
+	FTimerHandle PlanArbitrationBatchTimer;
+	bool bPlanArbitrationBatchRunning = false;
+	bool bPlanArbitrationBatchOffline = false;
+	FString PlanArbitrationBatchId;
+	FString PlanArbitrationBatchSetId;
+	FString PlanArbitrationBatchSetVersion;
+	FString PlanArbitrationBatchModeArg;
+	int32 PlanArbitrationBatchReplicates = 0;
+	int32 PlanArbitrationBatchExpectedModelRows = 0;
+	TArray<FNPCPlanArbitrationBatchStep> PlanArbitrationBatchSteps;
+	int32 PlanArbitrationBatchIndex = 0;
+	int32 PlanArbitrationBatchPhase = 0;
+	double PlanArbitrationBatchStepStart = 0.0;
+	int32 PlanArbitrationBatchExpectedRequestId = 0;
+	int32 PlanArbitrationBatchExpectedSerial = 0;
+	FNPCPlanArbitrationContextBasis PlanArbitrationBatchBasis;
+	TArray<FNPCPlanArbitrationBatchRow> PlanArbitrationBatchRows;
+	TMap<FString, FString> PlanArbitrationBatchReferenceKeys;
+	void TickPlanArbitrationBatch();
+	void FinishPlanArbitrationBatch(const FString& Status);
+	void RecordPlanArbitrationBatchModelRow(const FNPCPlanArbitrationBatchStep& Step, const FString& CancelReason);
+	bool WritePlanArbitrationBatchFiles(const FString& Status, FString& OutDetailPath, FString& OutSummaryPath) const;
 
 	// One-shot validation flag: the next resume start of an injected plan fails once, inside
 	// TryStartCurrentPlanStep, so the failure travels the real ReturnPlanToPoolAfterResumeFailure path.
@@ -1060,15 +1328,80 @@ private:
 	TSet<int32> PlanPoolValidationPlanIDs;
 	int32 PlanPoolValidationSerial = 0;
 	void ClearPlanPoolValidationState(const TCHAR* Reason);
+
+	// --- Plan-pool arbitration (experiment dry-run / execute) ---
+	bool bPlanPoolArbitrationPending = false;
+	FNPCPlanArbitrationRequest PendingPlanArbitration;
+	int32 PlanArbitrationInjectedCounter = 0;
+	static constexpr double PlanArbitrationExpirySeconds = 45.0;
+	FString BuildPlanPoolFingerprint() const;
+	void BuildPlanArbitrationContext(FNPCPlanArbitrationRequest& InOutRequest);
+	void HandlePlanArbitrationHttpResult(int32 RequestId, bool bSuccess, const FString& ContentOrError, int32 PromptTokens, int32 CompletionTokens);
+	void ProcessPlanArbitrationResponse(
+		const FNPCPlanArbitrationRequest& Request,
+		bool bTransportOk,
+		const FString& ContentOrError,
+		int32 PromptTokens,
+		int32 CompletionTokens);
+	bool ValidatePlanArbitrationResponse(
+		const FNPCPlanArbitrationRequest& Request,
+		const FString& Content,
+		TMap<int32, TPair<ENPCPlanOutcome, FString>>& OutDecisions,
+		FString& OutSummary,
+		TArray<FString>& OutErrors) const;
+	bool CheckPlanArbitrationStale(const FNPCPlanArbitrationRequest& Request, FString& OutReason) const;
+	bool ApplyPlanArbitrationOutcomes(
+		const FNPCPlanArbitrationRequest& Request,
+		const TArray<FNPCPlanArbitrationFinalDecision>& Decisions,
+		FNPCPlanArbitrationExecutionResult& OutResult);
+	static TArray<ENPCPlanOutcome> GetAllowedArbitrationOutcomes(ENPCPlanGate Gate);
+	FNPCPlanArbitrationResult LastPlanArbitrationResult;
+	int32 PlanArbitrationResultSerial = 0;
+	FTimerHandle PlanArbitrationAutoTimer;
+	bool bPlanArbitrationAutoRunning = false;
+	TArray<FNPCPlanArbitrationAutoStep> PlanArbitrationAutoSteps;
+	int32 PlanArbitrationAutoIndex = 0;
+	int32 PlanArbitrationAutoPhase = 0;
+	double PlanArbitrationAutoStepStart = 0.0;
+	int32 PlanArbitrationAutoExpectedSerial = 0;
+	FString PlanArbitrationAutoLoadedScenario;
+	FString PlanArbitrationAutoFingerprint;
+	TArray<FString> PlanArbitrationAutoResults;
+	int32 PlanArbitrationAutoFailCount = 0;
+	int32 PlanArbitrationAutoWarnCount = 0;
+	int32 PlanArbitrationAutoSkipCount = 0;
+	void TickPlanArbitrationAuto();
+	FTimerHandle PlanArbitrationExecuteAutoTimer;
+	bool bPlanArbitrationExecuteAutoRunning = false;
+	TArray<FNPCPlanArbitrationExecuteAutoStep> PlanArbitrationExecuteAutoSteps;
+	int32 PlanArbitrationExecuteAutoIndex = 0;
+	int32 PlanArbitrationExecuteAutoPhase = 0;
+	double PlanArbitrationExecuteAutoPhaseStart = 0.0;
+	int32 PlanArbitrationExecuteAutoExpectedSerial = 0;
+	FString PlanArbitrationExecuteAutoInitialFingerprint;
+	TArray<FString> PlanArbitrationExecuteAutoResults;
+	int32 PlanArbitrationExecuteAutoFailCount = 0;
+	void TickPlanArbitrationExecuteAuto();
 	FTimerHandle PlanPoolValidationAutoTimer;
 	bool bPlanPoolValidationAutoRunning = false;
+	EPlanPoolValidationRun PlanPoolValidationRun = EPlanPoolValidationRun::Regression;
+	FString PlanPoolComparisonMethod;
+	FString PlanPoolComparisonInjection;
+	FString PlanPoolComparisonScenarioId;
+	bool bPlanPoolComparisonCancel = false;
+	int32 PlanPoolComparisonFormalReplicate = 0;
+	static bool IsPlanPoolContinuityComparisonScenario(const FString& ScenarioId);
+	int32 GetLoadedFormalComparisonReplicate() const;
+	int32 PlanPoolTrialConversationPlanID = 0;
+	bool StartPlanPoolInterruptTrialActivity(int32 Slot, TArray<FString>& OutLines);
 	int32 PlanPoolValidationAutoStage = 0;
 	double PlanPoolValidationAutoStageStart = 0.0;
 	double PlanPoolValidationAutoWake = 0.0;
 	TArray<FString> PlanPoolValidationAutoResults;
 	bool bPlanPoolValidationAutoFailed = false;
 	void TickPlanPoolValidationAuto();
-	void GetPlanPoolValidationIdleBlockers(bool bNeedServiceAllowed, TArray<FString>& OutBlockers) const;
+	void TickPlanPoolContinuityComparison(double Now);
+	void GetPlanPoolValidationIdleBlockers(bool bNeedServiceAllowed, TArray<FString>& OutBlockers, bool bNeedEmptyPool = true) const;
 	void RecordPlanPoolValidationEvent(const TCHAR* EventType, const FString& Detail) const;
 	void AppendPlanPoolDecisionLines(
 		const FNPCPlanPoolLocalDecision& Decision,

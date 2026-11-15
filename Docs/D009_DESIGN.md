@@ -1,6 +1,6 @@
 # D-009 实现设计：挂起计划池与裁决
 
-状态：设计已确认；第一刀已实现并通过 C++/UHT 编译，等待 PIE 回归。2026-11-14。
+状态：设计已确认；计划池、dry-run 与实验场景 execute v1 均已通过 PIE（execute 12/12）。旧导航 CDO 调用已换为原生导航 API，通过 UBT 构建及吧台移动复测，复测未再出现导航 ensure。2026-11-14。
 对应 `Docs/DECISIONS.md` 的 D-009。本文同时记录最终设计和分阶段实现中的临时规则。
 
 ## 1. 现状（改动的出发点）
@@ -93,7 +93,7 @@ Gate 设为 Blocked（`resume_retry_cooldown`），在 `SuspendedPlanResumeRetry
 | Invalid | 浇水目标已不缺水或消失（`ValidateWaterStepForResume`）；需要玩家的计划而玩家已离开（快照 `player.present=false`） | 无，本地直接放弃 |
 | Blocked | 服务状态不允许自主活动（`IsServiceStateAutonomyAllowed`）；等点单未放行 | 继续挂起 / 放弃 |
 | StepsBroken | 目标仍有效，但当前步骤不可执行（`GetActivityUnavailableReason` 非空，如座位被占、精力不足） | 重新规划 / 继续挂起 / 放弃 |
-| Ready | 其余 | 全部四种 |
+| Ready | 其余 | 恢复 / 继续挂起 / 放弃（步骤仍可执行，因此不允许 replan） |
 
 每个 Gate 附一个原因字符串，进日志也进 LLM 输入。
 
@@ -132,6 +132,38 @@ Gate 设为 Blocked（`resume_retry_cooldown`），在 `SuspendedPlanResumeRetry
 - 最多恢复一个；多于一个时只取 `resume_id`，其余视为继续挂起。
 - 缺失的计划用本地默认；JSON 无法解析或超时 → 全部用本地默认，记 `arbitration_fallback`。
 
+**实验阶段的实际实现（2026-11-14）**——与上面原始设想的差异以此为准：
+- 只能通过已加载的实验场景触发：`Cafe.PlanPool.Scenario.Resolve llm|hybrid dryrun|execute`；正常游玩不调用。
+  代码在 `NPCAutonomyPlanPoolArbitration.cpp`，请求走 `ULLMClient::SendPlanArbitrationMessage`
+  （独立请求 ID，30 s 超时）。
+- 输入：`experiment{scenario_id,version,seed}`、`recent_player_utterance`（取场景的 ContextNote，保证 local/llm/hybrid
+  输入相同；不读真实对话历史）、`world{service_phase,player_pose}`、`npc{emotion,valence,arousal,mood,energy,boredom,task_pressure}`、
+  `candidates[]`（最多 3 个非 Invalid：plan_id, goal, remaining_steps, current_step, interruption_reason, suspended_seconds,
+  gate, gate_reason, allowed_outcomes）、`locally_abandoned[]`（Invalid 计划）。hybrid 每个候选另给
+  `concern_score, score_breakdown, local_default`，并给整体 `local_default{resume_plan_id,recommendation}`；llm 不给这些。
+- 输出：`{"decisions":[{"plan_id","outcome":"resume|keep_suspended|abandon|replan","reason"}],"summary"}`。
+- **允许结果（2026-11-14 收紧）**：Invalid → 本地 abandon；Blocked → keep_suspended / abandon；
+  StepsBroken → replan / keep_suspended / abandon；Ready → resume / keep_suspended / abandon（已删除 replan）。
+  replan = 目标仍值得完成，但当前步骤已不可执行；Ready 暂时不做用 keep_suspended。提示词对 llm 和 hybrid 相同。
+  越界（如 Ready + replan、StepsBroken/Blocked + resume）→ `outcome_not_allowed`，整份回答回退本地默认，不自动修正。
+  依据：预实验中不给分数时 20 个 Ready 计划有 3 个被模型标为 replan（15%，hybrid 0%）——
+  **预实验中发现的语义歧义，促使系统明确 replan 的适用条件**；不是最终实验结论。
+- 校验为**整体兜底**（比原设想更严格）：JSON 不合法、未知/重复 ID、遗漏候选、越过硬门、多个 resume、网络错误/超时、
+  响应过期 → 整份回答作废，全部用请求时保存的本地默认，只显示和记录。Invalid 一律本地 `abandon`。
+- 过期检测：请求时保存场景 ID/版本/seed/加载时间、计划池指纹、每个候选的 Gate；回来时任一不同或超过 45 s 即 `stale_response`。
+- 错误注入：`Cafe.PlanPool.Arbitration.Inject <llm|hybrid> <kind>` 用合成回答走同一校验路径，不联网。
+- dry-run 只记录结果。execute 在真正修改前再次核对场景、池指纹、Gate、前台活动、服务和其他 pending
+  状态；stale / 上下文变化直接取消，绝不执行本地兜底。相同上下文中的网络或非法回答则执行请求时保存的本地默认。
+- execute 先全量预检，再按 keep / abandon、最后 resume 的顺序应用；恢复复用生产路径，失败仍回池并进入原有冷却。
+- 任何最终结果包含 replan 时整批取消（`replan_execute_not_implemented`），因此当前仍没有真正的重新规划执行。
+
+**提示词 v2（2026-11-15，已编码，未编译/未 PIE）**：预实验中 llm 与 hybrid 在模糊台词（"花等会儿再浇也没关系"）下
+把仍可恢复的浇花计划放弃（execute 累计 hybrid 4/4、llm 2/2），推测原因是提示词未说明 keep_suspended 的后果，
+"最多一个 resume"被理解为"二选一"。v2 改为两步决定（先选现在做什么，其余计划逐个独立判断、默认保留；放弃不可逆，
+仅用于客人撤回或事实上已不需要；未被选中不是放弃的理由），并只在 hybrid 输入中说明挂念分的含义（0-100，不含客人话语）。
+版本号 `arb_prompt_v2` 写入请求、事件与批量 CSV；v1 数据单独保留。若 v2 仍出现错误放弃，再考虑本地规则
+"放弃可恢复计划必须引用客人话语中的取消依据"。
+
 **重新规划**：调用现有新计划请求，上下文里加 `replan_for: {goal, completed_steps, gate_reason}`，
 LLM 返回新步骤后以原目标和原 `PlanId` 回到前台。失败则继续挂起。
 
@@ -163,8 +195,8 @@ LLM 返回新步骤后以原目标和原 `PlanId` 回到前台。失败则继续
 
 - P 面板：计划区下方显示挂起计划池（id、目标、Gate、分数、上次结果、恢复/失败次数）；加载实验场景时多一行
   `Experiment / Seed / Frozen / Injected Plans`，注入的计划标 `[实验]`。
-- 场景注入器（2026-11-14，仅研究用，尚未编译）：`Cafe.PlanPool.Scenario.List / Load <id> [seed] / Show /
-  Resolve local [dryrun|execute] / Reset`；`Resolve llm|hybrid` 预留，输出 Not implemented。场景只构造输入，
+- 场景注入器（2026-11-14，仅研究用）：`Cafe.PlanPool.Scenario.List / Load <id> [seed] / Show /
+  Resolve <local|llm|hybrid> [dryrun|execute] / Reset`。场景只构造输入，
   硬门、分数和本地裁决均调用生产函数（`ComputePlanPoolLocalDecision` 只读、`ApplyPlanPoolLocalDecision` 执行）。
   细节见 `CURRENT_TASK.md`。
 
@@ -174,6 +206,9 @@ LLM 返回新步骤后以原目标和原 `PlanId` 回到前台。失败则继续
    坐下聊天结束语义、重复许可、恢复失败冷却、P 面板日志刷屏、分数与明细一致），**修复已编译通过，尚未 PIE**。收桌请求不再抹掉持久计划；每个计划携带
    浇水目标、挂起时间和玩家放行状态；P 面板显示池子、Gate、分数和结果。快照及两类 LLM 上下文也能看到挂起计划。
 2. **LLM 裁决 + 校验 + 兜底 + 重新规划 + 推翻日志**（B/C 组）。文件：加上 `LLMClient.h/.cpp`。
+   状态：**LLM/hybrid dry-run 已完成规则验证**（自动测试 39/39 通过）；**实验场景 execute v1 已编码**，
+   支持 keep / abandon / resume、本地 Invalid 与同上下文兜底，另有独立 mutating 回归命令。UBT 构建已通过，
+   `RunExecuteAll` PIE 12/12 通过。replan 执行和正常游玩接入未实现，完整裁决尚未完成。
 3. **台词与执行结果一致**。文件：`LLMClient.cpp`、`NPCActionQueueComponent.cpp`、`NPCAutonomyComponent.cpp`。
 4. **模式开关与实验命令**。文件：`CafeExperimentCommands.cpp`。
 

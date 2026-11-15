@@ -188,6 +188,16 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioLoadCommand(
 		{
 			return;
 		}
+		if (Autonomy->IsPlanArbitrationBatchRunning())
+		{
+			PrintPlanPoolLines({ TEXT("rejected: an arbitration batch is running (Cafe.PlanPool.Arbitration.AbortBatch)") });
+			return;
+		}
+		if (Autonomy->IsPlanPoolContinuityValidationRunning())
+		{
+			PrintPlanPoolLines({ TEXT("rejected: continuity validation owns the scenario (Cafe.PlanPool.Validation.AbortAuto)") });
+			return;
+		}
 		if (Args.Num() < 1)
 		{
 			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Scenario.Load <scenario_id> [seed]") });
@@ -225,7 +235,7 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioShowCommand(
 
 static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResolveCommand(
 	TEXT("Cafe.PlanPool.Scenario.Resolve"),
-	TEXT("Cafe.PlanPool.Scenario.Resolve <local|llm|hybrid> [dryrun|execute] : resolve the injected pool. Only local is implemented."),
+	TEXT("Cafe.PlanPool.Scenario.Resolve <local|llm|hybrid> [dryrun|execute] : resolve the injected pool. Model execute is experiment-only; replan cancels the whole execution."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
@@ -233,17 +243,28 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResolveCommand(
 		{
 			return;
 		}
+		if (Autonomy->IsPlanArbitrationBatchRunning())
+		{
+			PrintPlanPoolLines({ TEXT("rejected: an arbitration batch is running (Cafe.PlanPool.Arbitration.AbortBatch)") });
+			return;
+		}
+		if (Autonomy->IsPlanPoolContinuityValidationRunning())
+		{
+			PrintPlanPoolLines({ TEXT("rejected: continuity validation owns the scenario (Cafe.PlanPool.Validation.AbortAuto)") });
+			return;
+		}
 		const FString Method = Args.Num() >= 1 ? Args[0].TrimStartAndEnd().ToLower() : FString();
 		const FString Mode = Args.Num() >= 2 ? Args[1].TrimStartAndEnd().ToLower() : FString(TEXT("dryrun"));
-		if (Method == TEXT("llm") || Method == TEXT("hybrid"))
+		if ((Method == TEXT("llm") || Method == TEXT("hybrid")) && (Mode == TEXT("dryrun") || Mode == TEXT("execute")))
 		{
-			// Reserved for the next stage; never fall back to the local resolver silently.
-			PrintPlanPoolLines({ FString::Printf(TEXT("Not implemented: Resolve %s (only 'local' is available in this stage)"), *Method) });
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolArbitration(Method == TEXT("hybrid"), Mode == TEXT("execute"), FString(), Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolArbitration"));
 			return;
 		}
 		if (Method != TEXT("local") || (Mode != TEXT("dryrun") && Mode != TEXT("execute")))
 		{
-			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Scenario.Resolve local [dryrun|execute]   (llm, hybrid: not implemented)") });
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Scenario.Resolve <local|llm|hybrid> [dryrun|execute]") });
 			return;
 		}
 		TArray<FString> Lines;
@@ -321,6 +342,205 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolValidationAbortAutoComma
 		}
 	}));
 
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolContinuityRunCommand(
+	TEXT("Cafe.PlanPool.Continuity.Run"),
+	TEXT("Cafe.PlanPool.Continuity.Run : execute both plan recovery scenarios locally, without API requests. Abort with Cafe.PlanPool.Validation.AbortAuto."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolValidationAuto(Lines, EPlanPoolValidationRun::Continuity);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolContinuityCompareCommand(
+	TEXT("Cafe.PlanPool.Continuity.Compare"),
+	TEXT("Cafe.PlanPool.Continuity.Compare <local|llm|hybrid> [supplies] [cancel] [formal <1-10>] [valid|unknown_plan (injected)] : compare a deferred or cancelled task. Default: watering. Restart PIE between runs."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			int32 OptionIndex = 1;
+			const bool bCompareSupplies = Args.IsValidIndex(OptionIndex) && Args[OptionIndex].Equals(TEXT("supplies"), ESearchCase::IgnoreCase);
+			OptionIndex += bCompareSupplies ? 1 : 0;
+			const bool bCancel = Args.IsValidIndex(OptionIndex) && Args[OptionIndex].Equals(TEXT("cancel"), ESearchCase::IgnoreCase);
+			OptionIndex += bCancel ? 1 : 0;
+			int32 FormalReplicate = 0;
+			if (Args.IsValidIndex(OptionIndex) && Args[OptionIndex].Equals(TEXT("formal"), ESearchCase::IgnoreCase))
+			{
+				++OptionIndex;
+				if (Args.IsValidIndex(OptionIndex) && Args[OptionIndex].Len() <= 2)
+				{
+					FormalReplicate = FCString::Atoi(*Args[OptionIndex]);
+				}
+				if (FormalReplicate < 1 || FormalReplicate > 10 || Args[OptionIndex] != FString::FromInt(FormalReplicate))
+				{
+					PrintPlanPoolLines({ TEXT("formal expects one replicate number from 1 to 10") }, TEXT("PlanPoolComparison"));
+					return;
+				}
+				++OptionIndex;
+			}
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolContinuityComparison(
+				Args.Num() > 0 && Args.Num() <= OptionIndex + 1 ? Args[0].ToLower() : FString(),
+				bCompareSupplies, bCancel, FormalReplicate,
+				Args.IsValidIndex(OptionIndex) ? Args[OptionIndex].ToLower() : FString(), Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolComparison"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolContinuityInterruptionsCommand(
+	TEXT("Cafe.PlanPool.Continuity.Interruptions"),
+	TEXT("Cafe.PlanPool.Continuity.Interruptions <auto|manual> : start real activities, interrupt each through the dialogue path, then recover both from the production pool."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			const FString Mode = Args.IsEmpty() ? TEXT("auto") : Args[0].ToLower();
+			if (Mode != TEXT("auto") && Mode != TEXT("manual"))
+			{
+				PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Continuity.Interruptions <auto|manual>") }, TEXT("PlanPoolValidation"));
+				return;
+			}
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolValidationAuto(Lines, Mode == TEXT("manual")
+				? EPlanPoolValidationRun::PlayerInterruptions : EPlanPoolValidationRun::SimulatedInterruptions);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolValidation"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationInjectCommand(
+	TEXT("Cafe.PlanPool.Arbitration.Inject"),
+	TEXT("Cafe.PlanPool.Arbitration.Inject <llm|hybrid> <kind> [dryrun|execute] : feed a synthetic answer through the same validator and optional experiment execute path."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
+		if (!Autonomy)
+		{
+			return;
+		}
+		if (Autonomy->IsPlanPoolContinuityValidationRunning())
+		{
+			PrintPlanPoolLines({ TEXT("rejected: continuity validation owns the scenario (Cafe.PlanPool.Validation.AbortAuto)") });
+			return;
+		}
+		const FString Method = Args.Num() >= 1 ? Args[0].TrimStartAndEnd().ToLower() : FString();
+		if (Args.Num() < 2 || (Method != TEXT("llm") && Method != TEXT("hybrid")))
+		{
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Arbitration.Inject <llm|hybrid> <valid|keep_all|single_abandon|multi_resume|unknown_plan|gate_violation|missing_candidate|duplicate_plan|bad_json|network_error|ready_replan|steps_broken_resume|steps_broken_replan> [dryrun|execute]") }, TEXT("PlanPoolArbitration"));
+			return;
+		}
+		const FString Execution = Args.Num() >= 3 ? Args[2].TrimStartAndEnd().ToLower() : FString(TEXT("dryrun"));
+		if (Execution != TEXT("dryrun") && Execution != TEXT("execute"))
+		{
+			PrintPlanPoolLines({ TEXT("third argument must be dryrun or execute") }, TEXT("PlanPoolArbitration"));
+			return;
+		}
+		TArray<FString> Lines;
+		Autonomy->StartPlanPoolArbitration(Method == TEXT("hybrid"), Execution == TEXT("execute"), Args[1], Lines);
+		PrintPlanPoolLines(Lines, TEXT("PlanPoolArbitration"));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationRunAllCommand(
+	TEXT("Cafe.PlanPool.Arbitration.RunAll"),
+	TEXT("Cafe.PlanPool.Arbitration.RunAll : automated arbitration dry-run test over all scenarios (local / llm / hybrid, invalid answers, stale response). Prints a PASS/WARN/FAIL summary."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolArbitrationAuto(Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolArbitration"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationAbortAutoCommand(
+	TEXT("Cafe.PlanPool.Arbitration.AbortAuto"),
+	TEXT("Cafe.PlanPool.Arbitration.AbortAuto : stop the automated arbitration run and reset the scenario."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			Autonomy->AbortPlanPoolArbitrationAuto(TEXT("user_command"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationRunExecuteAllCommand(
+	TEXT("Cafe.PlanPool.Arbitration.RunExecuteAll"),
+	TEXT("Cafe.PlanPool.Arbitration.RunExecuteAll : isolated mutating regression for model/hybrid execute, fallback, stale, replan cancellation and resume failure."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			TArray<FString> Lines;
+			Autonomy->StartPlanPoolArbitrationExecuteAuto(Lines);
+			PrintPlanPoolLines(Lines, TEXT("PlanPoolArbitrationExecute"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationAbortExecuteAutoCommand(
+	TEXT("Cafe.PlanPool.Arbitration.AbortExecuteAuto"),
+	TEXT("Cafe.PlanPool.Arbitration.AbortExecuteAuto : stop the mutating arbitration regression and clean up its scenario."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			Autonomy->AbortPlanPoolArbitrationExecuteAuto(TEXT("user_command"));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationBatchCommand(
+	TEXT("Cafe.PlanPool.Arbitration.Batch"),
+	TEXT("Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel> <N> [llm|hybrid|both] [offline] : dry-run research batch; even N balances the two candidate orders. Writes detail and per-order summary CSVs in Saved/PlanPoolBatch. offline = synthetic answers, no network."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
+		if (!Autonomy)
+		{
+			return;
+		}
+		if (Args.Num() < 2 || !Args[1].IsNumeric())
+		{
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel> <N> [llm|hybrid|both] [offline]") }, TEXT("PlanPoolArbitration"));
+			return;
+		}
+		FString Mode = TEXT("both");
+		bool bOffline = false;
+		for (int32 Index = 2; Index < Args.Num(); ++Index)
+		{
+			const FString Arg = Args[Index].TrimStartAndEnd().ToLower();
+			if (Arg == TEXT("offline"))
+			{
+				bOffline = true;
+			}
+			else
+			{
+				Mode = Arg;
+			}
+		}
+		TArray<FString> Lines;
+		Autonomy->StartPlanPoolArbitrationBatch(Args[0], FCString::Atoi(*Args[1]), Mode, bOffline, Lines);
+		PrintPlanPoolLines(Lines, TEXT("PlanPoolArbitration"));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationAbortBatchCommand(
+	TEXT("Cafe.PlanPool.Arbitration.AbortBatch"),
+	TEXT("Cafe.PlanPool.Arbitration.AbortBatch : stop the arbitration batch, detach a pending request, reset the scenario and write the partial CSV."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
+		{
+			if (!Autonomy->IsPlanArbitrationBatchRunning())
+			{
+				PrintPlanPoolLines({ TEXT("no batch running") }, TEXT("PlanPoolArbitration"));
+				return;
+			}
+			Autonomy->AbortPlanPoolArbitrationBatch(TEXT("user_command"));
+		}
+	}));
+
 static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResetCommand(
 	TEXT("Cafe.PlanPool.Scenario.Reset"),
 	TEXT("Cafe.PlanPool.Scenario.Reset : remove only the injected plans, restore what the injector changed and unfreeze."),
@@ -328,6 +548,16 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResetCommand(
 	{
 		if (UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool())
 		{
+			if (Autonomy->IsPlanArbitrationBatchRunning())
+			{
+				PrintPlanPoolLines({ TEXT("rejected: an arbitration batch is running; use Cafe.PlanPool.Arbitration.AbortBatch") });
+				return;
+			}
+			if (Autonomy->IsPlanPoolContinuityValidationRunning())
+			{
+				PrintPlanPoolLines({ TEXT("rejected: continuity validation owns the scenario (Cafe.PlanPool.Validation.AbortAuto)") });
+				return;
+			}
 			TArray<FString> Lines;
 			Autonomy->ResetPlanPoolExperiment(Lines);
 			PrintPlanPoolLines(Lines);

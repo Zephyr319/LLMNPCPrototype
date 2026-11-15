@@ -465,8 +465,20 @@ void UNPCAutonomyComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	if (UWorld* ValidationWorld = GetWorld())
 	{
 		ValidationWorld->GetTimerManager().ClearTimer(PlanPoolValidationAutoTimer);
+		ValidationWorld->GetTimerManager().ClearTimer(PlanArbitrationAutoTimer);
+		ValidationWorld->GetTimerManager().ClearTimer(PlanArbitrationExecuteAutoTimer);
 	}
+	if (UWorld* BatchWorld = GetWorld())
+	{
+		BatchWorld->GetTimerManager().ClearTimer(PlanArbitrationBatchTimer);
+	}
+	bPlanArbitrationBatchRunning = false;
+	PlanPoolScoringPinnedWorldTime = -1.0;
+	bPlanArbitrationAutoRunning = false;
+	bPlanArbitrationExecuteAutoRunning = false;
 	bPlanPoolValidationAutoRunning = false;
+	bPlanPoolArbitrationPending = false;
+	PendingPlanArbitration = FNPCPlanArbitrationRequest();
 	ClearPlanPoolValidationState(TEXT("end_play"));
 	bAutonomyEnabled = false;
 	InterruptAutonomy(TEXT("end_play"));
@@ -616,7 +628,10 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 
 	// Plan-pool experiment freeze: the injected pool must stay exactly as loaded until an explicit
 	// Cafe.PlanPool.Scenario.Resolve / Reset, so automatic resumption is skipped.
-	if (!bPlanPoolExperimentFrozen && !bPlanPoolValidationFrozen
+	// bPlanArbitrationAutoRunning: the automated arbitration test keeps her idle between scenarios as well.
+	if (!bPlanPoolExperimentFrozen && !bPlanPoolValidationFrozen && !bPlanArbitrationAutoRunning
+		&& !bPlanArbitrationExecuteAutoRunning && !bPlanArbitrationBatchRunning
+		&& !IsPlanPoolContinuityValidationRunning()
 		&& ActivePlan.Status == ENPCAutonomyPlanStatus::None && !SuspendedPlans.IsEmpty())
 	{
 		if (ServiceManager
@@ -661,7 +676,8 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 
 	if (ServiceManager
 		&& ServiceManager->CurrentState == ECafeServiceState::WaitingForOrder
-		&& ActivePlan.Status == ENPCAutonomyPlanStatus::None)
+		&& ActivePlan.Status == ENPCAutonomyPlanStatus::None
+		&& !bPlanPoolContinuityProfileActive && !IsPlanPoolContinuityValidationRunning())
 	{
 		UpdateOrderWaitSilence(CurrentTime, false);
 	}
@@ -669,7 +685,8 @@ void UNPCAutonomyComponent::EvaluateAutonomyNow()
 	// Plan-pool experiment freeze: no new planning request, memory recall or ambient activity. A foreground plan
 	// (for example a service cleanup the customer asked for, or the plan an experiment executed) still runs its
 	// steps above, so service flows are not stalled.
-	if (bPlanPoolExperimentFrozen || bPlanPoolValidationFrozen)
+	if (bPlanPoolExperimentFrozen || bPlanPoolValidationFrozen || bPlanArbitrationAutoRunning
+		|| bPlanArbitrationExecuteAutoRunning || bPlanArbitrationBatchRunning || IsPlanPoolContinuityValidationRunning())
 	{
 		return;
 	}
@@ -1133,6 +1150,8 @@ void UNPCAutonomyComponent::InterruptAutonomy(const FString& Reason)
 			TEXT("sit_with_player"), ESearchCase::IgnoreCase))
 	{
 		++ActivePlan.CurrentStepIndex;
+		ActivePlan.InterruptedStepProgress = 0.0f;
+		ActivePlan.InterruptedWaterStartMoisture = -1.0f;
 		UE_LOG(
 			LogTemp,
 			Log,
@@ -2248,21 +2267,30 @@ FString UNPCAutonomyComponent::GetPlanPlantID(
 
 float UNPCAutonomyComponent::ComputePlanConcern(FString* OutBreakdown) const
 {
-	return ComputePlanConcern(ActivePlan, PlanSuspendedWorldTime, UnfinishedWaterPlantID, OutBreakdown);
+	return ComputePlanConcern(ActivePlan, PlanSuspendedWorldTime, OutBreakdown);
+}
+
+double UNPCAutonomyComponent::GetPlanPoolScoringWorldTime() const
+{
+	if (PlanPoolScoringPinnedWorldTime >= 0.0)
+	{
+		return PlanPoolScoringPinnedWorldTime;
+	}
+	const UWorld* ScoringWorld = GetWorld();
+	return ScoringWorld ? ScoringWorld->GetTimeSeconds() : 0.0;
 }
 
 float UNPCAutonomyComponent::ComputePlanConcern(
 	const FNPCAutonomyPlan& Plan,
 	double SuspendedAtTime,
-	const FString& PlanUnfinishedWaterPlantID,
 	FString* OutBreakdown) const
 {
-	if (Plan.Status == ENPCAutonomyPlanStatus::None || Plan.Steps.IsEmpty())
+	if (Plan.Status == ENPCAutonomyPlanStatus::None || !Plan.Steps.IsValidIndex(Plan.CurrentStepIndex))
 	{
 		return 0.0f;
 	}
-	const UWorld* World = GetWorld();
-	const double Now = World ? World->GetTimeSeconds() : 0.0;
+	// Normally the current world time; pinned to the load instant only while an arbitration batch runs.
+	const double Now = GetPlanPoolScoringWorldTime();
 
 	float Base = Plan.Commitment.Equals(TEXT("medium"), ESearchCase::IgnoreCase)
 		? PlanBaseConcernMedium
@@ -2282,36 +2310,20 @@ float UNPCAutonomyComponent::ComputePlanConcern(
 	}
 	const double Age = SuspendedAtTime >= 0.0 ? FMath::Max(Now - SuspendedAtTime, 0.0) : 0.0;
 	const float Decay = FMath::Pow(0.5f, static_cast<float>(Age) / FMath::Max(PlanConcernHalfLifeSeconds, 1.0f));
-	const float CommitmentPart = (Base + TaskBonus) * Decay;
-
-	float WaterPart = 0.0f;
-	const FString PlantID = GetPlanPlantID(Plan, PlanUnfinishedWaterPlantID);
-	if (!PlantID.IsEmpty())
-	{
-		TArray<FNPCConcern> Concerns;
-		BuildConcerns(Concerns);
-		for (const FNPCConcern& Concern : Concerns)
-		{
-			if (Concern.Kind == TEXT("plant") && Concern.Id.Equals(PlantID, ESearchCase::IgnoreCase))
-			{
-				WaterPart = Concern.Score * PlanWaterConcernWeight;
-				break;
-			}
-		}
-	}
-
-	const float Score = FMath::Min(CommitmentPart + WaterPart, 100.0f);
+	const float Progress = FMath::Clamp(Plan.InterruptedStepProgress, 0.0f, 1.0f);
+	const float ProgressBonus = Progress * FMath::Max(PlanProgressBonus, 0.0f);
+	const float Score = FMath::Clamp((Base + TaskBonus + ProgressBonus) * Decay, 0.0f, 100.0f);
 	if (OutBreakdown)
 	{
 		*OutBreakdown = FString::Printf(
-			TEXT("commitment=%s base=%.0f task=%.0f decay=%.2f age=%.0fs water(%s)=%.0f"),
+			TEXT("commitment=%s base=%.1f task=%.1f progress=%.3f progress_bonus=%.1f decay=%.3f age=%.0fs"),
 			*Plan.Commitment,
 			Base,
 			TaskBonus,
+			Progress,
+			ProgressBonus,
 			Decay,
-			Age,
-			PlantID.IsEmpty() ? TEXT("-") : *PlantID,
-			WaterPart);
+			Age);
 	}
 	return Score;
 }
@@ -2323,8 +2335,40 @@ float UNPCAutonomyComponent::ComputeSuspendedPlanConcern(
 	return ComputePlanConcern(
 		SuspendedPlan.Plan,
 		SuspendedPlan.SuspendedAtWorldTime,
-		SuspendedPlan.UnfinishedWaterPlantID,
 		OutBreakdown);
+}
+
+void UNPCAutonomyComponent::CaptureInterruptedStepProgress(FNPCAutonomyPlan& Plan) const
+{
+	if (!bActivityRunning || bCurrentActivityIsAmbient
+		|| !Plan.Steps.IsValidIndex(Plan.CurrentStepIndex)
+		|| !Plan.Steps[Plan.CurrentStepIndex].TrimStartAndEnd().Equals(CurrentActivityID, ESearchCase::IgnoreCase))
+	{
+		return;
+	}
+	if (CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase))
+	{
+		if (const AWaterablePlantActor* Plant = BoundWaterPlant.Get())
+		{
+			if (Plan.InterruptedWaterStartMoisture < 0.0f)
+			{
+				Plan.InterruptedWaterStartMoisture = WateringStartMoisture;
+			}
+			const float InitialWaterNeeded = Plant->NeedsWaterClearMoisture - Plan.InterruptedWaterStartMoisture;
+			if (InitialWaterNeeded > KINDA_SMALL_NUMBER)
+			{
+				// The plant keeps the water across resumes. Only credit moisture applied by this NPC.
+				Plan.InterruptedStepProgress = FMath::Clamp(
+					Plan.InterruptedStepProgress + WateringAddedMoisture / InitialWaterNeeded, 0.0f, 1.0f);
+			}
+		}
+		return;
+	}
+	if (ActionQueueComponent && RuntimePhase == ENPCAutonomyRuntimePhase::BuiltInQueue)
+	{
+		// This motion still restarts on resume. Do not add partial playback from different attempts.
+		Plan.InterruptedStepProgress = FMath::Max(Plan.InterruptedStepProgress, ActionQueueComponent->GetAutonomyWorkProgress());
+	}
 }
 
 bool UNPCAutonomyComponent::ResolvePlanCompetition(FString& OutDropReason) const
@@ -2610,6 +2654,7 @@ void UNPCAutonomyComponent::RecordSuspendedPlanEvent(
 	Payload->SetStringField(TEXT("goal"), SuspendedPlan.Plan.Goal);
 	Payload->SetStringField(TEXT("steps"), FString::Join(SuspendedPlan.Plan.Steps, TEXT(",")));
 	Payload->SetNumberField(TEXT("step_index"), SuspendedPlan.Plan.CurrentStepIndex);
+	Payload->SetNumberField(TEXT("action_progress"), SuspendedPlan.Plan.InterruptedStepProgress);
 	Payload->SetStringField(TEXT("interruption_reason"), SuspendedPlan.InterruptionReason);
 	Payload->SetStringField(TEXT("reason"), Reason);
 	Payload->SetStringField(TEXT("gate"), GetPlanGateName(Gate));
@@ -3003,17 +3048,31 @@ bool UNPCAutonomyComponent::ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDe
 		return false;
 	}
 
-	const int32 BestIndex = Decision.SelectedPlanID != 0
-		? FindSuspendedPlanIndexByID(Decision.SelectedPlanID)
-		: INDEX_NONE;
-	if (!SuspendedPlans.IsValidIndex(BestIndex))
+	if (Decision.SelectedPlanID == 0)
 	{
 		return false;
 	}
 
-	// 4. Resume. Keep the pool record as it was before the attempt: if the step fails to start, this exact
-	// record goes back into the pool with a retry cooldown instead of being re-judged as a fresh interruption.
-	const FNPCSuspendedPlan AttemptedPlan = SuspendedPlans[BestIndex];
+	FString ResumeFailure;
+	return ResumeSuspendedPlanByID(Decision.SelectedPlanID, TEXT("local_highest_ready"), ResumeFailure);
+}
+
+bool UNPCAutonomyComponent::ResumeSuspendedPlanByID(
+	int32 PlanID,
+	const TCHAR* SelectionReason,
+	FString& OutFailureReason)
+{
+	OutFailureReason.Reset();
+	const int32 PlanIndex = FindSuspendedPlanIndexByID(PlanID);
+	if (!SuspendedPlans.IsValidIndex(PlanIndex))
+	{
+		OutFailureReason = TEXT("resume_plan_missing");
+		return false;
+	}
+
+	// Keep the pool record as it was before the attempt: if the step fails to start, this exact record goes
+	// back into the pool with a retry cooldown instead of being re-judged as a fresh interruption.
+	const FNPCSuspendedPlan AttemptedPlan = SuspendedPlans[PlanIndex];
 	{
 		// Diagnostics for the resume that is about to be attempted (e.g. [WaterResume] target moisture).
 		FString SelectedGateReason;
@@ -3030,16 +3089,16 @@ bool UNPCAutonomyComponent::ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDe
 		*AttemptedPlan.LastConcernBreakdown,
 		AttemptedPlan.ResumeAttemptCount + 1,
 		AttemptedPlan.ResumeFailureCount);
-	RestoreSuspendedPlan(BestIndex);
+	RestoreSuspendedPlan(PlanIndex, SelectionReason);
 	if (TryStartCurrentPlanStep(true))
 	{
 		return true;
 	}
 
-	const FString ResumeFailure = LastPlanStepFailureReason.IsEmpty()
+	OutFailureReason = LastPlanStepFailureReason.IsEmpty()
 		? TEXT("resume_start_failed")
 		: FString::Printf(TEXT("resume_start_failed:%s"), *LastPlanStepFailureReason);
-	ReturnPlanToPoolAfterResumeFailure(AttemptedPlan, ResumeFailure);
+	ReturnPlanToPoolAfterResumeFailure(AttemptedPlan, OutFailureReason);
 	return false;
 }
 
@@ -3134,6 +3193,11 @@ void UNPCAutonomyComponent::RecordPlanEvent(const TCHAR* EventType, const FStrin
 {
 	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
 	Payload->SetStringField(TEXT("reason"), Reason);
+	Payload->SetNumberField(TEXT("plan_id"), ActivePlanID);
+	if (PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
+	{
+		Payload->SetStringField(TEXT("scenario_id"), PlanPoolExperimentScenarioId);
+	}
 	Payload->SetStringField(TEXT("goal"), ActivePlan.Goal);
 	Payload->SetStringField(TEXT("steps"), FString::Join(ActivePlan.Steps, TEXT(",")));
 	Payload->SetNumberField(TEXT("step_index"), ActivePlan.CurrentStepIndex);
@@ -6373,6 +6437,8 @@ void UNPCAutonomyComponent::AdvanceOrFinishPlan()
 	}
 
 	++ActivePlan.CurrentStepIndex;
+	ActivePlan.InterruptedStepProgress = 0.0f;
+	ActivePlan.InterruptedWaterStartMoisture = -1.0f;
 	if (ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
 	{
 		ScheduleNextDecision(DelayBetweenPlanStepsSeconds);
@@ -6427,6 +6493,11 @@ void UNPCAutonomyComponent::AdvanceOrFinishPlan()
 
 void UNPCAutonomyComponent::ClearActivePlan(const FString& Reason)
 {
+	if (!PlanPoolExperimentScenarioId.IsEmpty() && Reason == TEXT("completed")
+		&& PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
+	{
+		PlanPoolExperimentCompletedGoals.Add(ActivePlanID, ActivePlan.Goal);
+	}
 	if (UWorld* World = GetWorld())
 	{
 		World->GetTimerManager().ClearTimer(PlanThoughtDisplayTimerHandle);
@@ -6490,6 +6561,7 @@ void UNPCAutonomyComponent::SuspendOrDiscardPlan(const FString& InterruptionReas
 		SuspendedPlan.PlanID = ActivePlanID > 0 ? ActivePlanID : NextSuspendedPlanID++;
 		SuspendedPlan.Plan = ActivePlan;
 		SuspendedPlan.Plan.Status = ENPCAutonomyPlanStatus::Suspended;
+		CaptureInterruptedStepProgress(SuspendedPlan.Plan);
 		SuspendedPlan.InterruptionReason = InterruptionReason;
 		SuspendedPlan.ResumeCount = ActivePlanResumeCount;
 		SuspendedPlan.ResumeAttemptCount = ActivePlanResumeAttemptCount;
@@ -6513,8 +6585,6 @@ void UNPCAutonomyComponent::SuspendOrDiscardPlan(const FString& InterruptionReas
 		}
 		SuspendedPlan.LastGate = ENPCPlanGate::Blocked;
 		SuspendedPlan.LastGateReason = InterruptionReason;
-		// The score depends on the pool (an unfinished watering record raises its plant's concern), so it is
-		// computed once after the plan is in the pool, and that single result is stored and logged.
 		const int32 StoredIndex = SuspendedPlans.Add(SuspendedPlan);
 		RefreshSuspendedPlanScore(SuspendedPlans[StoredIndex]);
 		SuspendedPlan = SuspendedPlans[StoredIndex];
@@ -6848,7 +6918,7 @@ bool UNPCAutonomyComponent::StartActivity(
 		}
 		else
 		{
-			ActionQueueComponent->EnqueueAnimation(
+			ActionQueueComponent->EnqueueAutonomyWork(
 				ActiveActivityAnimation,
 				Activity.AnimationSlotName,
 				Activity.AnimationPlayRate,
@@ -6857,10 +6927,14 @@ bool UNPCAutonomyComponent::StartActivity(
 	}
 	else if (!bResumingTablewareReturn)
 	{
-		ActionQueueComponent->EnqueueWait(
-			WaterTarget
-				? FMath::Clamp(WaterNeededSeconds, Activity.AnimationFallbackSeconds, 40.0f)
-				: Activity.AnimationFallbackSeconds);
+		if (WaterTarget)
+		{
+			ActionQueueComponent->EnqueueWait(FMath::Clamp(WaterNeededSeconds, Activity.AnimationFallbackSeconds, 40.0f));
+		}
+		else
+		{
+			ActionQueueComponent->EnqueueAutonomyWork(nullptr, NAME_None, 1.0f, Activity.AnimationFallbackSeconds);
+		}
 		UE_LOG(LogTemp, Warning, TEXT("[Autonomy] animation not loaded for %s; using wait fallback."), *ActivityID);
 	}
 	if (HeldPropMesh)
@@ -7850,6 +7924,13 @@ void UNPCAutonomyComponent::PreparePlayerSpeechStartle()
 
 void UNPCAutonomyComponent::HandleInteractiveLLMRequestStarted()
 {
+	if (bPlanPoolValidationAutoRunning
+		&& (PlanPoolValidationRun == EPlanPoolValidationRun::SimulatedInterruptions
+			|| PlanPoolValidationRun == EPlanPoolValidationRun::PlayerInterruptions)
+		&& bActivityRunning && PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
+	{
+		PlanPoolTrialConversationPlanID = ActivePlanID;
+	}
 	// A new utterance calls her attention back: an earlier release no longer applies.
 	// (LastPlayerSpeechWorldTime is updated by PreparePlayerSpeechStartle below.)
 	for (FNPCSuspendedPlan& SuspendedPlan : SuspendedPlans)
@@ -7864,6 +7945,7 @@ void UNPCAutonomyComponent::HandleInteractiveLLMRequestStarted()
 		InteractionPayload->SetStringField(TEXT("activity"), CurrentActivityID);
 		InteractionPayload->SetBoolField(TEXT("activity_running"), bActivityRunning);
 		InteractionPayload->SetStringField(TEXT("plan_goal"), ActivePlan.Goal);
+		InteractionPayload->SetNumberField(TEXT("plan_id"), ActivePlanID);
 		InteractionPayload->SetNumberField(TEXT("plan_status"), static_cast<int32>(ActivePlan.Status));
 		InteractionPayload->SetNumberField(TEXT("plan_step_index"), ActivePlan.CurrentStepIndex);
 		InteractionPayload->SetStringField(TEXT("service_state"), GetServiceStateName());

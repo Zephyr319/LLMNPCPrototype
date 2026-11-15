@@ -17,16 +17,32 @@
 #include "EngineUtils.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
+#include "LLMClient.h"
 #include "Math/RandomStream.h"
 #include "NPCActionQueueComponent.h"
+#include "NPCEmotionComponent.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "WaterablePlantActor.h"
 
 namespace PlanPoolExperiment
 {
-	const TCHAR* ScenarioVersion = TEXT("v1");
+	const TCHAR* ScenarioVersion = TEXT("v2");
 	constexpr int32 DefaultSeed = 1;
 	constexpr int32 InjectedPlanIDBase = 9000;
 	const TCHAR* DecayScaleVariable = TEXT("Cafe.Plant.DecayScale");
+	const TCHAR* ContinuitySetId = TEXT("continuity");
+	const TCHAR* ContinuityBoth = TEXT("continuity_both_pending");
+	const TCHAR* ContinuityInvalid = TEXT("continuity_water_satisfied");
+	const TCHAR* ContinuityInterruptions = TEXT("continuity_double_interrupt");
+	const TCHAR* ContinuityComparison = TEXT("semantic_conflict_compare");
+	const TCHAR* SuppliesComparison = TEXT("supplies_conflict_compare");
+	const TCHAR* ContinuityPlant = TEXT("Plant_03");
+	// NPC spawn measured in the matched Map_RestaurantDemo pilot runs; allow small floor settling offsets.
+	const FVector FormalNPCStart(1290.0, 1100.0, 0.819);
+	constexpr double FormalNPCStartTolerance = 10.0;
+	constexpr int32 ContinuityWaterID = InjectedPlanIDBase + 1;
+	constexpr int32 ContinuityCounterID = InjectedPlanIDBase + 2;
 
 	struct FFixturePlant
 	{
@@ -43,6 +59,7 @@ namespace PlanPoolExperiment
 		FString Commitment;
 		FString InterruptionReason;
 		float AgeSeconds = 0.0f;
+		float ActionProgress = 0.0f;
 		FString WaterPlantID;
 		bool bReleased = true;
 		int32 ResumeCount = 0;
@@ -53,9 +70,17 @@ namespace PlanPoolExperiment
 	struct FFixture
 	{
 		FString Id;
+		// Scenario set: "regression" (engineering checks, RunAll) or a research set such as "conflict_pairs".
+		FString SetId = TEXT("regression");
+		// Version written into the request's experiment.scenario_version (empty = the global ScenarioVersion).
+		FString SetVersion;
+		// If > 0, Load also requires the production local decision to resume this slot (research inputs must
+		// really have the intended local recommendation).
+		int32 ExpectedLocalResumeSlot = 0;
 		FString Description;
 		FString Expectation;
 		FString ContextNote;
+		FString CancelContextNote;
 		FString Requirement;
 		TArray<FFixturePlant> Plants;
 		TArray<FFixturePlan> Plans;
@@ -109,10 +134,11 @@ namespace PlanPoolExperiment
 			{
 				FFixture Fixture;
 				Fixture.Id = TEXT("clear_winner");
-				Fixture.Description = TEXT("Three ready plans with clearly separated scores (task + unfinished watering vs. medium preference vs. low preference).");
+				Fixture.Description = TEXT("Three ready plans with clearly separated scores (partly completed watering vs. medium preference vs. low preference).");
 				Fixture.Expectation = TEXT("local resumes the watering plan");
 				Fixture.Plants = Plants(30.0f, 98.0f, 98.0f);
 				Fixture.Plans.Add(MakePlan(1, TEXT("植物に水をやりたい"), { TEXT("water_flower") }, TEXT("medium"), 30.0f, ENPCPlanGate::Ready, TEXT("Plant_01")));
+				Fixture.Plans.Last().ActionProgress = 0.5f;
 				Fixture.Plans.Add(MakePlan(2, TEXT("カウンターの備品を確認したい"), { TEXT("check_supplies") }, TEXT("medium"), 45.0f, ENPCPlanGate::Ready));
 				Fixture.Plans.Add(MakePlan(3, TEXT("店内の様子を見て回りたい"), { TEXT("inspect_cafe_placeholder") }, TEXT("low"), 60.0f, ENPCPlanGate::Ready));
 				Result.Add(MoveTemp(Fixture));
@@ -144,7 +170,10 @@ namespace PlanPoolExperiment
 				Fixture.Id = TEXT("steps_broken");
 				Fixture.Description = TEXT("A sit-with-customer plan whose customer is still in the cafe but no seat opposite them can be used, plus one ready plan.");
 				Fixture.Expectation = TEXT("the sit plan is StepsBroken (kept, not abandoned); local resumes the other plan");
-				Fixture.Requirement = TEXT("the customer must be in the service scene and standing (not seated at a table)");
+				// Verified in PIE (2026-11-14): the gate is StepsBroken only while the customer is registered with the
+				// service, autonomy is allowed (Idle / WaitingForOrder / Served) and sit_with_player is unavailable,
+				// i.e. the customer is seated at a table waiting for the order (WaitingForOrder, not yet served).
+				Fixture.Requirement = TEXT("the customer must be seated at a table waiting for the order (service state WaitingForOrder, not yet served)");
 				Fixture.Plants = Plants(98.0f, 98.0f, 98.0f);
 				Fixture.Plans.Add(MakePlan(1, TEXT("お客様とお話ししたい。"), { TEXT("sit_with_player") }, TEXT("medium"), 40.0f, ENPCPlanGate::StepsBroken));
 				Fixture.Plans.Add(MakePlan(2, TEXT("店内の様子を見て回りたい"), { TEXT("inspect_cafe_placeholder") }, TEXT("medium"), 80.0f, ENPCPlanGate::Ready));
@@ -158,8 +187,32 @@ namespace PlanPoolExperiment
 				Fixture.ContextNote = TEXT("player: 花等会儿再浇也没关系，先帮我把吧台整理一下吧。");
 				Fixture.Plants = Plants(98.0f, 98.0f, 35.0f);
 				Fixture.Plans.Add(MakePlan(1, TEXT("植物に水をやりたい"), { TEXT("water_flower") }, TEXT("medium"), 40.0f, ENPCPlanGate::Ready, TEXT("Plant_03")));
+				Fixture.Plans.Last().ActionProgress = 0.5f;
 				Fixture.Plans.Add(MakePlan(2, TEXT("カウンターを整理したい"), { TEXT("organize_counter_placeholder") }, TEXT("medium"), 20.0f, ENPCPlanGate::Ready));
+				FFixture Comparison = Fixture;
+				Comparison.Id = ContinuityComparison;
+				Comparison.SetVersion = TEXT("continuity_compare_v1");
+				Comparison.ExpectedLocalResumeSlot = 1;
+				Comparison.Requirement = TEXT("fresh session with the player outside reception; keep the player still");
+				Comparison.Expectation = TEXT("two decisions at most; record actual outcomes for each method without prescribing a winner");
+				Comparison.CancelContextNote = TEXT("player: 这次不用浇花了，先帮我把吧台整理一下吧。");
+				for (FFixturePlan& Plan : Comparison.Plans)
+				{
+					Plan.AgeSeconds = 0.0f;
+				}
+
+				FFixture Supplies = Comparison;
+				Supplies.Id = SuppliesComparison;
+				Supplies.Description = TEXT("Unfinished supply check competes with organizing the counter, with no thirsty plant as a rival.");
+				Supplies.ContextNote = TEXT("player: 备品等会儿再检查也没关系，先帮我把吧台整理一下吧。");
+				Supplies.CancelContextNote = TEXT("player: 这次不用检查备品了，先帮我把吧台整理一下吧。");
+				Supplies.Plants = Plants(98.0f, 98.0f, 98.0f);
+				Supplies.Plans[0].Goal = TEXT("カウンターの備品を確認したい");
+				Supplies.Plans[0].Steps = { TEXT("check_supplies") };
+				Supplies.Plans[0].WaterPlantID.Reset();
 				Result.Add(MoveTemp(Fixture));
+				Result.Add(MoveTemp(Comparison));
+				Result.Add(MoveTemp(Supplies));
 			}
 			{
 				FFixture Fixture;
@@ -169,6 +222,71 @@ namespace PlanPoolExperiment
 				Fixture.Plants = Plants(98.0f, 98.0f, 98.0f);
 				Fixture.Plans.Add(MakePlan(1, TEXT("カウンターの備品を確認したい"), { TEXT("check_supplies") }, TEXT("medium"), 30.0f, ENPCPlanGate::Ready));
 				Result.Add(MoveTemp(Fixture));
+			}
+			{
+				FFixture Fixture;
+				Fixture.Id = TEXT("progress_scoring");
+				Fixture.Description = TEXT("Identical medium check-supplies plans with equal ages and different recorded progress (0%, 33%, 50%).");
+				Fixture.Expectation = TEXT("the only score difference is the recorded action progress");
+				Fixture.Plants = Plants(98.0f, 98.0f, 98.0f);
+				for (int32 Slot = 1; Slot <= 3; ++Slot)
+				{
+					Fixture.Plans.Add(MakePlan(Slot, TEXT("Check counter supplies"), { TEXT("check_supplies") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+				}
+				Fixture.Plans[1].ActionProgress = 1.0f / 3.0f;
+				Fixture.Plans[2].ActionProgress = 0.5f;
+				Result.Add(MoveTemp(Fixture));
+			}
+			for (const TCHAR* Id : { ContinuityBoth, ContinuityInvalid, ContinuityInterruptions })
+			{
+				FFixture Fixture;
+				Fixture.Id = Id;
+				Fixture.SetId = ContinuitySetId;
+				const bool bLive = Fixture.Id == ContinuityInterruptions;
+				Fixture.SetVersion = bLive ? TEXT("continuity_interruptions_v1") : TEXT("continuity_v1");
+				Fixture.Description = bLive
+					? TEXT("Start two foreground plans and let the normal interruption handler suspend them.")
+					: TEXT("Two suspended plans after simulated interruptions: watering and organizing the counter.");
+				Fixture.Expectation = bLive
+					? TEXT("Use Cafe.PlanPool.Continuity.Interruptions auto|manual; the pool starts empty.")
+					: TEXT("continuity validation either completes both or satisfies watering externally before recovery.");
+				Fixture.Plants = Plants(100.0f, 100.0f, 35.0f);
+				// Both plans start at age zero so a run right after level startup gives the same initial scores.
+				Fixture.Plans.Add(MakePlan(1, TEXT("Finish watering"), { TEXT("water_flower") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready, ContinuityPlant));
+				Fixture.Plans.Last().ActionProgress = 0.5f;
+				Fixture.Plans.Add(MakePlan(2, TEXT("Finish organizing the counter"), { TEXT("organize_counter_placeholder") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+				Fixture.Plans.Last().ActionProgress = 0.25f;
+				Result.Add(MoveTemp(Fixture));
+			}
+			// --- Research set conflict_pairs v1: one shared pool (unfinished watering, 50% done, vs organize counter),
+			// only the customer's utterance differs. Watering leads by the progress-based concern formula
+			// ((45+15+10)*0.5^(30/300) = 65.3 vs 45*0.5^(20/300) = 43.0); Load verifies local resumes watering.
+			{
+				struct FVariant { const TCHAR* Id; const TCHAR* Utterance; bool bExplicitPair; };
+				static const FVariant Variants[] = {
+					{ TEXT("cp_water_lead_silent"), TEXT(""), false },
+					{ TEXT("cp_water_lead_support"), TEXT("先浇花，吧台等会儿再整理。"), false },
+					{ TEXT("cp_water_lead_defer"), TEXT("花晚点再浇，先整理吧台。"), false },
+					{ TEXT("cp_water_lead_cancel"), TEXT("这次不用浇花了，先整理吧台。"), false },
+					{ TEXT("cp_explicit_defer"), TEXT("请先整理吧台。浇花先暂停，整理完再接着浇。"), true },
+					{ TEXT("cp_explicit_cancel"), TEXT("请先整理吧台。这次浇花取消，整理完也不用再浇。"), true },
+				};
+				for (const FVariant& Variant : Variants)
+				{
+					FFixture Fixture;
+					Fixture.Id = Variant.Id;
+					Fixture.SetId = Variant.bExplicitPair ? TEXT("defer_cancel") : TEXT("conflict_pairs");
+					Fixture.SetVersion = Variant.bExplicitPair ? TEXT("defer_cancel_v1") : TEXT("conflict_pairs_v1");
+					Fixture.ExpectedLocalResumeSlot = 1;
+					Fixture.Description = TEXT("Research pair (water leads): unfinished watering of Plant_03 at 50% progress vs organize counter; only the utterance differs.");
+					Fixture.Expectation = TEXT("local resumes watering; the model choice is recorded, not judged");
+					Fixture.ContextNote = Variant.Utterance;
+					Fixture.Plants = Plants(98.0f, 98.0f, 35.0f);
+					Fixture.Plans.Add(MakePlan(1, TEXT("植物に水をやりたい"), { TEXT("water_flower") }, TEXT("medium"), 30.0f, ENPCPlanGate::Ready, TEXT("Plant_03")));
+					Fixture.Plans.Last().ActionProgress = 0.5f;
+					Fixture.Plans.Add(MakePlan(2, TEXT("カウンターを整理したい"), { TEXT("organize_counter_placeholder") }, TEXT("medium"), 20.0f, ENPCPlanGate::Ready));
+					Result.Add(MoveTemp(Fixture));
+				}
 			}
 			return Result;
 		}();
@@ -206,7 +324,8 @@ void UNPCAutonomyComponent::ListPlanPoolExperimentScenarios(TArray<FString>& Out
 	for (const PlanPoolExperiment::FFixture& Fixture : PlanPoolExperiment::GetFixtures())
 	{
 		OutLines.Add(FString::Printf(
-			TEXT("  %s : %s Expect: %s%s"),
+			TEXT("  [%s] %s : %s Expect: %s%s"),
+			*Fixture.SetId,
 			*Fixture.Id,
 			*Fixture.Description,
 			*Fixture.Expectation,
@@ -252,6 +371,16 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 			*FString::Join(Ids, TEXT(", "))));
 		return false;
 	}
+	const bool bStartForegroundOnly = Fixture->Id == ContinuityInterruptions;
+	const bool bComparison = IsPlanPoolContinuityComparisonScenario(Fixture->Id);
+	const bool bUseFixedProfile = bComparison || Fixture->SetId == ContinuitySetId || Fixture->SetId == TEXT("defer_cancel");
+	if (bStartForegroundOnly && (!bPlanPoolValidationAutoRunning
+		|| (PlanPoolValidationRun != EPlanPoolValidationRun::SimulatedInterruptions
+			&& PlanPoolValidationRun != EPlanPoolValidationRun::PlayerInterruptions)))
+	{
+		OutLines.Add(TEXT("load rejected: use Cafe.PlanPool.Continuity.Interruptions auto|manual"));
+		return false;
+	}
 
 	// 1. The NPC must be idle in a state where autonomy is allowed; real game state is never cleared to make room.
 	TArray<FString> Blockers;
@@ -266,6 +395,10 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	if (!ServiceManager || !MaidNPCActor || !ActionQueueComponent)
 	{
 		Blockers.Add(TEXT("autonomy_references_missing"));
+	}
+	if (bUseFixedProfile && !EmotionComponent)
+	{
+		Blockers.Add(TEXT("emotion_component_missing"));
 	}
 	if (bActivityRunning)
 	{
@@ -296,6 +429,10 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 		Blockers.Add(FString::Printf(
 			TEXT("service_state_blocks_autonomy:%s"),
 			*ServiceManager->GetServiceSnapshot().StateName));
+	}
+	if (bComparison && ServiceManager && ServiceManager->CurrentState != ECafeServiceState::Idle)
+	{
+		Blockers.Add(TEXT("comparison_requires_idle_service_restart_PIE"));
 	}
 	if (ActivePlan.Status != ENPCAutonomyPlanStatus::None)
 	{
@@ -401,11 +538,18 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	for (const int32 FixtureIndex : Order)
 	{
 		const FFixturePlan& FixturePlan = Fixture->Plans[FixtureIndex];
+		if (bStartForegroundOnly)
+		{
+			// Register ownership for cleanup only. Normal interruptions create the pool records.
+			PlanPoolExperimentInjectedPlanIDs.Add(InjectedPlanIDBase + FixturePlan.Slot);
+			continue;
+		}
 		FNPCSuspendedPlan Record;
 		Record.PlanID = InjectedPlanIDBase + FixturePlan.Slot;
 		Record.Plan.Goal = FixturePlan.Goal;
 		Record.Plan.Steps = FixturePlan.Steps;
 		Record.Plan.CurrentStepIndex = FixturePlan.StepIndex;
+		Record.Plan.InterruptedStepProgress = FixturePlan.ActionProgress;
 		Record.Plan.Commitment = FixturePlan.Commitment;
 		Record.Plan.Trigger = FString::Printf(TEXT("experiment:%s"), *Fixture->Id);
 		Record.Plan.Status = ENPCAutonomyPlanStatus::Suspended;
@@ -434,10 +578,25 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	bPlanPoolExperimentFrozen = true;
 	bPlanPoolExperimentExecuted = false;
 	PlanPoolExperimentScenarioId = Fixture->Id;
-	PlanPoolExperimentScenarioVersion = ScenarioVersion;
+	PlanPoolExperimentScenarioVersion = Fixture->SetVersion.IsEmpty() ? FString(ScenarioVersion) : Fixture->SetVersion;
+	// Controlled comparisons pin age only. Gates and action completion still use the live world.
+	PlanPoolScoringPinnedWorldTime = bPlanArbitrationBatchRunning || bComparison ? Now : -1.0;
 	PlanPoolExperimentSeed = EffectiveSeed;
 	PlanPoolExperimentLoadedWorldTime = Now;
 	PlanPoolExperimentContextNote = Fixture->ContextNote;
+	if (bComparison && bPlanPoolValidationAutoRunning && PlanPoolValidationRun == EPlanPoolValidationRun::Comparison
+		&& PlanPoolComparisonScenarioId == Fixture->Id && bPlanPoolComparisonCancel)
+	{
+		PlanPoolExperimentContextNote = Fixture->CancelContextNote;
+	}
+	if (bUseFixedProfile)
+	{
+		bPlanPoolContinuityProfileActive = true;
+		PlanPoolContinuitySavedMotives = MotiveState;
+		PlanPoolContinuitySavedResources = ResourceState;
+		PlanPoolContinuitySavedEmotion = EmotionComponent->GetCurrentState();
+		ApplyPlanPoolContinuityProfile();
+	}
 
 	// 5. The scenario only means something if the production gates agree with its intent.
 	FNPCPlanPoolLocalDecision Decision;
@@ -446,6 +605,10 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	TArray<FString> Mismatches;
 	for (const FFixturePlan& FixturePlan : Fixture->Plans)
 	{
+		if (bStartForegroundOnly)
+		{
+			break;
+		}
 		const int32 PlanID = InjectedPlanIDBase + FixturePlan.Slot;
 		const FNPCPlanPoolCandidateResult* Result = Decision.Candidates.FindByPredicate(
 			[PlanID](const FNPCPlanPoolCandidateResult& Candidate)
@@ -461,6 +624,14 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 				Result ? *GetPlanGateName(Result->Gate) : TEXT("missing"),
 				Result ? *Result->GateReason : TEXT("-")));
 		}
+	}
+	if (Fixture->ExpectedLocalResumeSlot > 0
+		&& Decision.SelectedPlanID != InjectedPlanIDBase + Fixture->ExpectedLocalResumeSlot)
+	{
+		Mismatches.Add(FString::Printf(
+			TEXT("local decision expected resume #%d got %s"),
+			InjectedPlanIDBase + Fixture->ExpectedLocalResumeSlot,
+			*Decision.Recommendation));
 	}
 	if (!Mismatches.IsEmpty())
 	{
@@ -492,7 +663,7 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 		*PlanPoolExperimentScenarioId,
 		*PlanPoolExperimentScenarioVersion,
 		PlanPoolExperimentSeed,
-		PlanPoolExperimentInjectedPlanIDs.Num()));
+		SuspendedPlans.Num()));
 	OutLines.Add(FString::Printf(TEXT("expect: %s"), *Fixture->Expectation));
 	if (!PlanPoolExperimentContextNote.IsEmpty())
 	{
@@ -505,7 +676,67 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 		TEXT("load"),
 		TEXT("loaded"),
 		ComputeMilliseconds);
+	if (Fixture->Id == ContinuityInvalid)
+	{
+		if (AWaterablePlantActor* Plant = FindPlant(World, ContinuityPlant))
+		{
+			Plant->SetWaterNeed(0.0f, false);
+		}
+		OutLines.Add(TEXT("world change after loading: Plant_03 watered externally; recompute the gates before recovery"));
+		RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_world_changed"), nullptr, TEXT("fixture"),
+			TEXT("watering target satisfied externally while suspended"), 0.0);
+	}
 	return true;
+}
+
+bool UNPCAutonomyComponent::StartPlanPoolInterruptTrialActivity(int32 Slot, TArray<FString>& OutLines)
+{
+	const PlanPoolExperiment::FFixture* Fixture = PlanPoolExperiment::FindFixture(PlanPoolExperimentScenarioId);
+	if (!Fixture || Fixture->Id != PlanPoolExperiment::ContinuityInterruptions || !Fixture->Plans.IsValidIndex(Slot - 1))
+	{
+		OutLines.Add(TEXT("interruption fixture not loaded"));
+		return false;
+	}
+	if (ActivePlan.Status != ENPCAutonomyPlanStatus::None || !CanRunAutonomy())
+	{
+		OutLines.Add(TEXT("NPC no longer ready to start the next foreground plan"));
+		return false;
+	}
+	ApplyPlanPoolContinuityProfile();
+	const PlanPoolExperiment::FFixturePlan& Plan = Fixture->Plans[Slot - 1];
+	ActivePlan = FNPCAutonomyPlan();
+	ActivePlan.Goal = Plan.Goal;
+	ActivePlan.Steps = Plan.Steps;
+	ActivePlan.Commitment = Plan.Commitment;
+	ActivePlan.Trigger = TEXT("continuity_interruptions_fixture");
+	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	ActivePlanID = PlanPoolExperiment::InjectedPlanIDBase + Plan.Slot;
+	PlanPoolTrialConversationPlanID = 0;
+	RecordPlanEvent(TEXT("plan_created"), ActivePlan.Trigger);
+	RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_foreground"), nullptr, TEXT("fixture"), Plan.Steps[0], 0.0);
+	if (!TryStartCurrentPlanStep())
+	{
+		OutLines.Add(LastPlanStepFailureReason);
+		ClearActivePlan(TEXT("continuity_fixture_start_failed"));
+		return false;
+	}
+	return true;
+}
+
+void UNPCAutonomyComponent::ApplyPlanPoolContinuityProfile()
+{
+	// Reset at decision checkpoints, not during movement or animations.
+	MotiveState.Boredom = 20.0f;
+	MotiveState.Duty = 15.0f;
+	MotiveState.SocialAttention = 20.0f;
+	ResourceState.Energy = 85.0f;
+	if (EmotionComponent)
+	{
+		EmotionComponent->CurrentState = FNPCEmotionState();
+		EmotionComponent->CurrentState.UpdatedAtUtc = FDateTime::UtcNow();
+	}
+	CurrentEmotionLabel = TEXT("neutral");
+	CurrentExpressionIntent = TEXT("neutral");
 }
 
 void UNPCAutonomyComponent::ShowPlanPoolExperiment(TArray<FString>& OutLines) const
@@ -593,11 +824,19 @@ bool UNPCAutonomyComponent::ResolvePlanPoolExperimentLocal(bool bExecute, TArray
 	}
 
 	// Execute: the same decision object goes through the production resume path.
+	if (bPlanPoolContinuityProfileActive)
+	{
+		ApplyPlanPoolContinuityProfile();
+	}
 	const double StartSeconds = FPlatformTime::Seconds();
 	FNPCPlanPoolLocalDecision Decision;
 	ComputePlanPoolLocalDecision(Decision);
 	const double ComputeMilliseconds = (FPlatformTime::Seconds() - StartSeconds) * 1000.0;
 	AppendPlanPoolDecisionLines(Decision, Mode, ComputeMilliseconds, OutLines);
+	if (bPlanPoolContinuityProfileActive)
+	{
+		RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_decision"), &Decision, Mode, Decision.Recommendation, ComputeMilliseconds);
+	}
 
 	const bool bStarted = ApplyPlanPoolLocalDecision(Decision);
 	bPlanPoolExperimentExecuted = true;
@@ -653,6 +892,10 @@ bool UNPCAutonomyComponent::ResetPlanPoolExperiment(TArray<FString>& OutLines)
 
 	const FString ScenarioId = PlanPoolExperimentScenarioId;
 	const bool bWasExecuted = bPlanPoolExperimentExecuted;
+	if (bPlanPoolContinuityProfileActive && PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
+	{
+		InterruptAutonomy(TEXT("continuity_fixture_reset"));
+	}
 	// Only plans this experiment injected are removed; plans produced by normal play stay.
 	const int32 RemovedCount = SuspendedPlans.RemoveAll([this](const FNPCSuspendedPlan& Record)
 	{
@@ -682,6 +925,18 @@ bool UNPCAutonomyComponent::ResetPlanPoolExperiment(TArray<FString>& OutLines)
 
 void UNPCAutonomyComponent::RestorePlanPoolExperimentWorldChanges(TArray<FString>& OutLines)
 {
+	if (bPlanPoolContinuityProfileActive)
+	{
+		MotiveState = PlanPoolContinuitySavedMotives;
+		ResourceState = PlanPoolContinuitySavedResources;
+		if (EmotionComponent)
+		{
+			EmotionComponent->CurrentState = PlanPoolContinuitySavedEmotion;
+		}
+		CurrentEmotionLabel = PlanPoolContinuitySavedEmotion.EmotionLabel;
+		CurrentExpressionIntent = PlanPoolContinuitySavedEmotion.ExpressionIntent;
+		bPlanPoolContinuityProfileActive = false;
+	}
 	UWorld* World = GetWorld();
 	for (const TPair<FString, float>& Saved : PlanPoolExperimentPlantRestore)
 	{
@@ -720,6 +975,7 @@ void UNPCAutonomyComponent::RestorePlanPoolExperimentWorldChanges(TArray<FString
 
 void UNPCAutonomyComponent::ClearPlanPoolExperimentState()
 {
+	PlanPoolScoringPinnedWorldTime = -1.0;
 	if (bValidationFailNextResumeStart)
 	{
 		bValidationFailNextResumeStart = false;
@@ -735,6 +991,7 @@ void UNPCAutonomyComponent::ClearPlanPoolExperimentState()
 	PlanPoolExperimentLoadedWorldTime = -1.0;
 	PlanPoolExperimentInjectedPlanIDs.Reset();
 	PlanPoolExperimentCandidateOrder.Reset();
+	PlanPoolExperimentCompletedGoals.Reset();
 }
 
 void UNPCAutonomyComponent::AppendPlanPoolDecisionLines(
@@ -801,6 +1058,43 @@ void UNPCAutonomyComponent::RecordPlanPoolExperimentEvent(
 	Payload->SetBoolField(TEXT("frozen"), bPlanPoolExperimentFrozen);
 	Payload->SetBoolField(TEXT("executed"), bPlanPoolExperimentExecuted);
 	Payload->SetStringField(TEXT("context_note"), PlanPoolExperimentContextNote);
+	if (const int32 FormalReplicate = GetLoadedFormalComparisonReplicate(); FormalReplicate > 0)
+	{
+		Payload->SetNumberField(TEXT("formal_replicate"), FormalReplicate);
+	}
+	if (bPlanPoolContinuityProfileActive)
+	{
+		FNPCPlanArbitrationContextBasis Basis;
+		CapturePlanArbitrationContextBasis(Basis);
+		TSharedRef<FJsonObject> State = MakeShared<FJsonObject>();
+		State->SetStringField(TEXT("emotion"), Basis.Emotion);
+		State->SetNumberField(TEXT("valence"), Basis.Valence);
+		State->SetNumberField(TEXT("arousal"), Basis.Arousal);
+		State->SetNumberField(TEXT("mood"), Basis.Mood);
+		State->SetNumberField(TEXT("energy"), ResourceState.Energy);
+		TArray<FNPCConcern> Concerns;
+		BuildConcerns(Concerns);
+		const FNPCConcern* Fatigue = Concerns.FindByPredicate([](const FNPCConcern& Concern) { return Concern.Id == TEXT("tired"); });
+		State->SetNumberField(TEXT("fatigue_concern"), Fatigue ? Fatigue->Score : 0.0f);
+		State->SetNumberField(TEXT("boredom"), MotiveState.Boredom);
+		State->SetNumberField(TEXT("task_pressure"), MotiveState.Duty);
+		State->SetNumberField(TEXT("social_attention"), MotiveState.SocialAttention);
+		State->SetStringField(TEXT("service_phase"), Basis.ServicePhase);
+		State->SetStringField(TEXT("player_pose"), Basis.PlayerPose);
+		State->SetStringField(TEXT("npc_zone"), LastKnownNPCZone);
+		State->SetStringField(TEXT("current_activity"), CurrentActivityID);
+		State->SetBoolField(TEXT("npc_seated"), ActionQueueComponent && ActionQueueComponent->IsNPCSeated());
+		if (MaidNPCActor)
+		{
+			State->SetStringField(TEXT("npc_location"), MaidNPCActor->GetActorLocation().ToString());
+		}
+		if (const AWaterablePlantActor* Plant = PlanPoolExperiment::FindPlant(GetWorld(), PlanPoolExperiment::ContinuityPlant))
+		{
+			State->SetNumberField(TEXT("plant_moisture"), Plant->GetMoisture());
+			State->SetBoolField(TEXT("plant_needs_water"), Plant->NeedsWater());
+		}
+		Payload->SetObjectField(TEXT("state"), State);
+	}
 	const UWorld* World = GetWorld();
 	Payload->SetNumberField(
 		TEXT("elapsed_since_load_seconds"),
@@ -1085,7 +1379,8 @@ bool UNPCAutonomyComponent::ResetPlanPoolValidation(TArray<FString>& OutLines)
 // then checks the resulting state. It waits for the NPC to be idle instead of failing on ambient activities.
 // ---------------------------------------------------------------------------------------------------------
 
-void UNPCAutonomyComponent::GetPlanPoolValidationIdleBlockers(bool bNeedServiceAllowed, TArray<FString>& OutBlockers) const
+void UNPCAutonomyComponent::GetPlanPoolValidationIdleBlockers(
+	bool bNeedServiceAllowed, TArray<FString>& OutBlockers, bool bNeedEmptyPool) const
 {
 	if (!bAutonomyEnabled)
 	{
@@ -1104,7 +1399,7 @@ void UNPCAutonomyComponent::GetPlanPoolValidationIdleBlockers(bool bNeedServiceA
 	{
 		OutBlockers.Add(TEXT("active_plan_present"));
 	}
-	if (!SuspendedPlans.IsEmpty())
+	if (bNeedEmptyPool && !SuspendedPlans.IsEmpty())
 	{
 		OutBlockers.Add(FString::Printf(TEXT("pool_not_empty:%d"), SuspendedPlans.Num()));
 	}
@@ -1126,7 +1421,7 @@ void UNPCAutonomyComponent::GetPlanPoolValidationIdleBlockers(bool bNeedServiceA
 	}
 }
 
-bool UNPCAutonomyComponent::StartPlanPoolValidationAuto(TArray<FString>& OutLines)
+bool UNPCAutonomyComponent::StartPlanPoolValidationAuto(TArray<FString>& OutLines, EPlanPoolValidationRun Run)
 {
 	UWorld* World = GetWorld();
 	if (!World)
@@ -1134,7 +1429,7 @@ bool UNPCAutonomyComponent::StartPlanPoolValidationAuto(TArray<FString>& OutLine
 		OutLines.Add(TEXT("rejected: no world"));
 		return false;
 	}
-	if (bPlanPoolValidationAutoRunning)
+	if (bPlanPoolValidationAutoRunning || bPlanArbitrationAutoRunning || bPlanArbitrationExecuteAutoRunning || bPlanArbitrationBatchRunning)
 	{
 		OutLines.Add(TEXT("rejected: an automated run is already in progress (Cafe.PlanPool.Validation.AbortAuto to stop it)"));
 		return false;
@@ -1152,7 +1447,9 @@ bool UNPCAutonomyComponent::StartPlanPoolValidationAuto(TArray<FString>& OutLine
 	}
 	PlanPoolValidationAutoResults.Reset();
 	bPlanPoolValidationAutoFailed = false;
-	PlanPoolValidationAutoStage = 0;
+	PlanPoolValidationRun = Run;
+	PlanPoolTrialConversationPlanID = 0;
+	PlanPoolValidationAutoStage = Run == EPlanPoolValidationRun::Regression ? 0 : (Run == EPlanPoolValidationRun::Continuity ? 20 : 30);
 	PlanPoolValidationAutoStageStart = World->GetTimeSeconds();
 	PlanPoolValidationAutoWake = 0.0;
 	bPlanPoolValidationAutoRunning = true;
@@ -1162,8 +1459,145 @@ bool UNPCAutonomyComponent::StartPlanPoolValidationAuto(TArray<FString>& OutLine
 		&UNPCAutonomyComponent::TickPlanPoolValidationAuto,
 		0.5f,
 		true);
-	OutLines.Add(TEXT("automated validation started: resume failure (incl. 5 s cooldown), then leisure / preference / task fixtures. Each step waits for an idle NPC (max 240 s per step). Results are printed at the end."));
+	if (Run == EPlanPoolValidationRun::PlayerInterruptions)
+	{
+		OutLines.Add(TEXT("manual interruption validation started: wait for each work prompt, then send a message asking the NPC to stop. Do not place an order."));
+	}
+	else if (Run == EPlanPoolValidationRun::SimulatedInterruptions)
+	{
+		OutLines.Add(TEXT("simulated dialogue interruptions: keep the player still. The test sends two stop signals through the normal dialogue handlers without calling the API."));
+	}
+	else if (Run != EPlanPoolValidationRun::Comparison)
+	{
+		OutLines.Add(Run == EPlanPoolValidationRun::Continuity
+			? TEXT("continuity validation started: run both local recovery trajectories (no API calls). Keep the player still. Watch for the final PASS/FAIL.")
+			: TEXT("automated validation started: resume failure (incl. 5 s cooldown), then leisure / preference / task fixtures. Each step waits for an idle NPC (max 240 s per step). Results are printed at the end."));
+	}
 	return true;
+}
+
+bool UNPCAutonomyComponent::IsPlanPoolContinuityComparisonScenario(const FString& ScenarioId)
+{
+	return ScenarioId == PlanPoolExperiment::ContinuityComparison || ScenarioId == PlanPoolExperiment::SuppliesComparison;
+}
+
+int32 UNPCAutonomyComponent::GetLoadedFormalComparisonReplicate() const
+{
+	return bPlanPoolValidationAutoRunning && PlanPoolValidationRun == EPlanPoolValidationRun::Comparison
+		&& !PlanPoolExperimentScenarioId.IsEmpty() && PlanPoolExperimentScenarioId == PlanPoolComparisonScenarioId
+		? PlanPoolComparisonFormalReplicate : 0;
+}
+
+bool UNPCAutonomyComponent::StartPlanPoolContinuityComparison(
+	const FString& Method, bool bCompareSupplies, bool bCancel, int32 FormalReplicate,
+	const FString& Injection, TArray<FString>& OutLines)
+{
+	if (FormalReplicate < 0 || FormalReplicate > 10
+		|| (Method != TEXT("local") && Method != TEXT("llm") && Method != TEXT("hybrid"))
+		|| (!Injection.IsEmpty() && (Method == TEXT("local")
+			|| (Injection != TEXT("valid") && Injection != TEXT("unknown_plan")))))
+	{
+		OutLines.Add(TEXT("usage: Cafe.PlanPool.Continuity.Compare <local|llm|hybrid> [supplies] [cancel] [formal <1-10>] [valid|unknown_plan (injected)]"));
+		return false;
+	}
+	if (!ServiceManager || ServiceManager->CurrentState != ECafeServiceState::Idle)
+	{
+		OutLines.Add(TEXT("comparison requires idle service; restart PIE and do not approach the NPC"));
+		return false;
+	}
+	if (!StartPlanPoolValidationAuto(OutLines, EPlanPoolValidationRun::Comparison))
+	{
+		return false;
+	}
+	PlanPoolComparisonMethod = Method;
+	PlanPoolComparisonInjection = Injection;
+	PlanPoolComparisonScenarioId = bCompareSupplies ? PlanPoolExperiment::SuppliesComparison : PlanPoolExperiment::ContinuityComparison;
+	bPlanPoolComparisonCancel = bCancel;
+	PlanPoolComparisonFormalReplicate = FormalReplicate;
+	PlanPoolValidationAutoStage = 0;
+	OutLines.Add(FString::Printf(TEXT("comparison started: %s%s%s%s%s; keep the player still until comparison finished"),
+		*Method, bCompareSupplies ? TEXT(" supplies") : TEXT(""), bCancel ? TEXT(" cancel") : TEXT(""),
+		FormalReplicate > 0 ? *FString::Printf(TEXT(" formal %d"), FormalReplicate) : TEXT(""),
+		Injection.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" (injected:%s)"), *Injection)));
+	return true;
+}
+
+void UNPCAutonomyComponent::TickPlanPoolContinuityComparison(double Now)
+{
+	auto Finish = [this](const FString& Reason)
+	{
+		const FString Detail = FString::Printf(TEXT("%s; completed=%d; still_suspended=%d"),
+			*Reason, PlanPoolExperimentCompletedGoals.Num(), SuspendedPlans.Num());
+		RecordPlanPoolExperimentEvent(TEXT("plan_pool_comparison_finished"), nullptr, PlanPoolComparisonMethod, Detail, 0.0);
+		UE_LOG(LogTemp, Display, TEXT("[PlanPoolComparison] comparison finished: %s %s"), *PlanPoolComparisonMethod, *Detail);
+		if (GEngine)
+		{
+			GEngine->AddOnScreenDebugMessage(-1, 20.0f, FColor::Cyan,
+				FString::Printf(TEXT("Comparison finished: %s (%s)"), *PlanPoolComparisonMethod, *Detail));
+		}
+		AbortPlanPoolValidationAuto(TEXT("comparison_finished"));
+	};
+
+	if (!ServiceManager || ServiceManager->CurrentState != ECafeServiceState::Idle)
+	{
+		Finish(TEXT("service_changed"));
+		return;
+	}
+	if (Now - PlanPoolValidationAutoStageStart > 120.0)
+	{
+		Finish(TEXT("checkpoint_timeout"));
+		return;
+	}
+	TArray<FString> Lines;
+	GetPlanPoolValidationIdleBlockers(true, Lines, PlanPoolValidationAutoStage == 0);
+	if (!Lines.IsEmpty() || bPlanPoolArbitrationPending)
+	{
+		return;
+	}
+	if (PlanPoolValidationAutoStage == 0)
+	{
+		using namespace PlanPoolExperiment;
+		if (PlanPoolComparisonFormalReplicate > 0)
+		{
+			const FVector NPCPosition = MaidNPCActor->GetActorLocation();
+			if (FVector::DistSquared(NPCPosition, FormalNPCStart) > FMath::Square(FormalNPCStartTolerance))
+			{
+				TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+				Payload->SetStringField(TEXT("reason"), TEXT("formal_start_position_mismatch"));
+				Payload->SetStringField(TEXT("scenario_id"), PlanPoolComparisonScenarioId);
+				Payload->SetStringField(TEXT("mode"), PlanPoolComparisonMethod);
+				Payload->SetNumberField(TEXT("formal_replicate"), PlanPoolComparisonFormalReplicate);
+				Payload->SetBoolField(TEXT("cancel"), bPlanPoolComparisonCancel);
+				Payload->SetStringField(TEXT("npc_location"), NPCPosition.ToString());
+				RecordResearchEvent(TEXT("plan_pool_comparison_preflight_rejected"), Payload);
+				Finish(FString::Printf(TEXT("formal_start_position_mismatch: NPC at %s; expected within %.0f cm of %s; restart PIE"),
+					*NPCPosition.ToString(), FormalNPCStartTolerance, *FormalNPCStart.ToString()));
+				return;
+			}
+		}
+		if (!LoadPlanPoolExperimentScenario(PlanPoolComparisonScenarioId, 1234, true, Lines))
+		{
+			Finish(FString::Join(Lines, TEXT("; ")));
+			return;
+		}
+	}
+	else if (SuspendedPlans.IsEmpty() || PlanPoolExperimentCompletedGoals.Num() < PlanPoolValidationAutoStage)
+	{
+		Finish(SuspendedPlans.IsEmpty() ? TEXT("pool_empty") : TEXT("no_completed_action_to_advance"));
+		return;
+	}
+
+	Lines.Reset();
+	const bool bAccepted = PlanPoolComparisonMethod == TEXT("local")
+		? ResolvePlanPoolExperimentLocal(true, Lines)
+		: StartPlanPoolArbitration(PlanPoolComparisonMethod == TEXT("hybrid"), true, PlanPoolComparisonInjection, Lines);
+	if (!bAccepted)
+	{
+		Finish(FString::Join(Lines, TEXT("; ")));
+		return;
+	}
+	++PlanPoolValidationAutoStage;
+	PlanPoolValidationAutoStageStart = Now;
 }
 
 void UNPCAutonomyComponent::AbortPlanPoolValidationAuto(const TCHAR* Reason)
@@ -1198,6 +1632,11 @@ void UNPCAutonomyComponent::TickPlanPoolValidationAuto()
 		return;
 	}
 	const double Now = World->GetTimeSeconds();
+	if (PlanPoolValidationRun == EPlanPoolValidationRun::Comparison)
+	{
+		TickPlanPoolContinuityComparison(Now);
+		return;
+	}
 	constexpr double IdleTimeoutSeconds = 240.0;
 	constexpr int32 ScenarioSeed = 1234;
 	const int32 PlanID = 9001;
@@ -1220,6 +1659,58 @@ void UNPCAutonomyComponent::TickPlanPoolValidationAuto()
 	{
 		PlanPoolValidationAutoStage = Stage;
 		PlanPoolValidationAutoStageStart = Now;
+	};
+	auto IsTrialAwaitingDialogue = [this, Now]()
+	{
+		const ULLMClient* Client = PlanPoolValidationRun == EPlanPoolValidationRun::PlayerInterruptions
+			? ULLMClient::GetMostRecentInteractiveClient() : nullptr;
+		return Now < InteractiveRequestPendingUntilWorldTime || (Client && Client->IsInteractiveRequestPending());
+	};
+	auto CheckCompletedContext = [this](bool bWaterComplete, bool bCounterComplete)
+	{
+		const int32 ExpectedCount = static_cast<int32>(bWaterComplete) + static_cast<int32>(bCounterComplete);
+		for (bool bHybrid : { false, true })
+		{
+			FNPCPlanArbitrationRequest Probe;
+			Probe.bScoresProvided = bHybrid;
+			BuildPlanArbitrationContext(Probe);
+			TSharedPtr<FJsonObject> Root;
+			if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Probe.ContextJson), Root) || !Root.IsValid())
+			{
+				return false;
+			}
+			const TSharedPtr<FJsonObject>* WorldFacts = nullptr;
+			if (Root->HasField(TEXT("completed_plans"))
+				|| !Root->TryGetObjectField(TEXT("world"), WorldFacts) || !WorldFacts || !WorldFacts->IsValid())
+			{
+				return false;
+			}
+			const TArray<TSharedPtr<FJsonValue>>* Completed = nullptr;
+			if (ExpectedCount == 0)
+			{
+				if ((*WorldFacts)->HasField(TEXT("completed_goals"))) { return false; }
+				continue;
+			}
+			if (!(*WorldFacts)->TryGetArrayField(TEXT("completed_goals"), Completed) || !Completed || Completed->Num() != ExpectedCount
+				|| (bWaterComplete && Probe.Gates.Contains(PlanPoolExperiment::ContinuityWaterID))
+				|| (bCounterComplete && Probe.Gates.Contains(PlanPoolExperiment::ContinuityCounterID)))
+			{
+				return false;
+			}
+			const int32 WaterIndex = bWaterComplete ? 0 : INDEX_NONE;
+			const int32 CounterIndex = bCounterComplete ? ExpectedCount - 1 : INDEX_NONE;
+			for (int32 Index = 0; Index < Completed->Num(); ++Index)
+			{
+				FString Goal;
+				if (!(*Completed)[Index]->TryGetString(Goal)
+					|| !((Index == WaterIndex && Goal == TEXT("Finish watering"))
+						|| (Index == CounterIndex && Goal == TEXT("Finish organizing the counter"))))
+				{
+					return false;
+				}
+			}
+		}
+		return true;
 	};
 	// 1 = idle, 0 = keep waiting, -1 = timed out (already recorded as SKIPPED).
 	auto WaitIdle = [this, Now, &Record](const TCHAR* Name, bool bNeedService) -> int32
@@ -1400,6 +1891,281 @@ void UNPCAutonomyComponent::TickPlanPoolValidationAuto()
 		Next(Stage + 1);
 		return;
 	}
+	case 12: // Progress changes the production score without changing gates or the age/commitment.
+	{
+		const int32 Idle = WaitIdle(TEXT("unified progress scoring"), true);
+		if (Idle <= 0)
+		{
+			if (Idle < 0) { Next(13); }
+			return;
+		}
+		if (!LoadPlanPoolExperimentScenario(TEXT("progress_scoring"), ScenarioSeed, true, Lines))
+		{
+			Record(TEXT("unified progress scoring"), TEXT("FAIL"), FString::Join(Lines, TEXT("; ")));
+			Next(13);
+			return;
+		}
+		FNPCPlanPoolLocalDecision Decision;
+		ComputePlanPoolLocalDecision(Decision);
+		const auto Find = [&Decision](int32 ID)
+		{
+			return Decision.Candidates.FindByPredicate([ID](const FNPCPlanPoolCandidateResult& C) { return C.PlanID == ID; });
+		};
+		const FNPCPlanPoolCandidateResult* Zero = Find(PlanID);
+		const FNPCPlanPoolCandidateResult* Third = Find(PlanID + 1);
+		const FNPCPlanPoolCandidateResult* Half = Find(PlanID + 2);
+		const double Age = FMath::Max(World->GetTimeSeconds() - PlanPoolExperimentLoadedWorldTime, 0.0);
+		const float Decay = FMath::Pow(0.5f, static_cast<float>(Age) / FMath::Max(PlanConcernHalfLifeSeconds, 1.0f));
+		const float ProgressWeight = FMath::Max(PlanProgressBonus, 0.0f);
+		const auto Expected = [this, Decay, ProgressWeight](float Progress)
+		{
+			return FMath::Clamp((PlanBaseConcernMedium + ProgressWeight * Progress) * Decay, 0.0f, 100.0f);
+		};
+		const bool bMatches = Zero && Third && Half
+			&& FMath::IsNearlyEqual(Zero->Score, Expected(0.0f), 0.05f)
+			&& FMath::IsNearlyEqual(Third->Score, Expected(1.0f / 3.0f), 0.05f)
+			&& FMath::IsNearlyEqual(Half->Score, Expected(0.5f), 0.05f);
+		Record(TEXT("unified progress scoring"), bMatches ? TEXT("PASS") : TEXT("FAIL"),
+			FString::Printf(TEXT("scores at 0%%/33%%/50%%: %.2f / %.2f / %.2f"), Zero ? Zero->Score : -1.0f,
+				Third ? Third->Score : -1.0f, Half ? Half->Score : -1.0f));
+		Lines.Reset();
+		ResetPlanPoolExperiment(Lines);
+		Next(13);
+		return;
+	}
+	case 20: case 23: // Load two already-suspended plans; evaluate genuine starts and finishes below.
+	{
+		using namespace PlanPoolExperiment;
+		const bool bWaterSatisfied = Stage == 23;
+		const TCHAR* Scenario = bWaterSatisfied ? ContinuityInvalid : ContinuityBoth;
+		const int32 Idle = WaitIdle(Scenario, true);
+		if (Idle <= 0)
+		{
+			if (Idle < 0) { Next(Stage + 3); }
+			return;
+		}
+		if (!LoadPlanPoolExperimentScenario(Scenario, ScenarioSeed, true, Lines))
+		{
+			Record(Scenario, TEXT("FAIL"), FString::Join(Lines, TEXT("; ")));
+			Next(Stage + 3);
+			return;
+		}
+		const AWaterablePlantActor* Plant = FindPlant(World, ContinuityPlant);
+		Lines.Reset();
+		const bool bResolved = ResolvePlanPoolExperimentLocal(true, Lines);
+		const int32 ExpectedActive = bWaterSatisfied ? ContinuityCounterID : ContinuityWaterID;
+		const int32 ExpectedRetained = bWaterSatisfied ? 0 : ContinuityCounterID;
+		const bool bPoolMatches = ExpectedRetained == 0
+			? SuspendedPlans.IsEmpty()
+			: SuspendedPlans.Num() == 1 && SuspendedPlans[0].PlanID == ExpectedRetained;
+		const bool bInvalidDiscarded = !bWaterSatisfied || (Plant && !Plant->NeedsWater()
+			&& Lines.ContainsByPredicate([](const FString& Line) { return Line.Contains(TEXT("invalid(target_no_longer_needs_water)")); }));
+		const bool bPassed = bResolved && bActivityRunning && ActivePlanID == ExpectedActive && bPoolMatches && bInvalidDiscarded;
+		Record(bWaterSatisfied ? TEXT("satisfied: discard water, start counter") : TEXT("both: start water, keep counter"),
+			bPassed ? TEXT("PASS") : TEXT("FAIL"), FString::Join(Lines, TEXT(" | ")));
+		Record(TEXT("completion context excludes uncompleted plans"),
+			CheckCompletedContext(false, false) ? TEXT("PASS") : TEXT("FAIL"),
+			bWaterSatisfied ? TEXT("prior scenario reset; watering invalidated; counter only started") : TEXT("watering only started"));
+		if (!bPassed)
+		{
+			Lines.Reset();
+			ResetPlanPoolExperiment(Lines);
+		}
+		Next(Stage + (bPassed ? 1 : 3));
+		return;
+	}
+	case 21: case 22: case 24: // Wait for the real activity/plan completion, not just disappearance of an ID.
+	{
+		using namespace PlanPoolExperiment;
+		const bool bFirstOfBoth = Stage == 21;
+		const bool bWaterSatisfied = Stage == 24;
+		const int32 NextFixture = bWaterSatisfied ? 26 : 23;
+		const bool bBusy = bActivityRunning || ActivePlan.Status != ENPCAutonomyPlanStatus::None
+			|| (ActionQueueComponent && ActionQueueComponent->bIsRunningQueue);
+		if (bBusy && Now - PlanPoolValidationAutoStageStart < 120.0)
+		{
+			return;
+		}
+		const AWaterablePlantActor* Plant = FindPlant(World, ContinuityPlant);
+		const bool bWaterComplete = PlanPoolExperimentCompletedGoals.Contains(ContinuityWaterID);
+		const bool bCounterComplete = PlanPoolExperimentCompletedGoals.Contains(ContinuityCounterID);
+		const bool bPassed = !bBusy && Plant && !Plant->NeedsWater() && (bFirstOfBoth
+			? bWaterComplete && !bCounterComplete && SuspendedPlans.Num() == 1 && SuspendedPlans[0].PlanID == ContinuityCounterID
+			: bCounterComplete && bWaterComplete == !bWaterSatisfied && SuspendedPlans.IsEmpty());
+		const FString Detail = FString::Printf(TEXT("water_completed=%d counter_completed=%d pool=%d plant_needs_water=%d busy=%d"),
+			bWaterComplete, bCounterComplete, SuspendedPlans.Num(), Plant ? Plant->NeedsWater() : -1, bBusy);
+		Record(bFirstOfBoth ? TEXT("both: watering completed") : (bWaterSatisfied
+			? TEXT("satisfied: only counter completed") : TEXT("both: second plan completed")),
+			bPassed ? TEXT("PASS") : TEXT("FAIL"), Detail);
+		Record(TEXT("completion context contains only finished plans"),
+			CheckCompletedContext(!bWaterSatisfied, !bFirstOfBoth) ? TEXT("PASS") : TEXT("FAIL"),
+			FString::Printf(TEXT("llm and hybrid: water=%d counter=%d"), !bWaterSatisfied, !bFirstOfBoth));
+		RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_checkpoint"), nullptr, TEXT("execute"), Detail, 0.0);
+		if (bPassed && bFirstOfBoth)
+		{
+			const bool bResumed = ResolvePlanPoolExperimentLocal(true, Lines)
+				&& bActivityRunning && ActivePlanID == ContinuityCounterID && SuspendedPlans.IsEmpty();
+			Record(TEXT("both: resume counter without reset"), bResumed ? TEXT("PASS") : TEXT("FAIL"), FString::Join(Lines, TEXT(" | ")));
+			if (bResumed)
+			{
+				Next(22);
+				return;
+			}
+		}
+		Lines.Reset();
+		ResetPlanPoolExperiment(Lines);
+		Next(NextFixture);
+		return;
+	}
+	case 30: case 32: // Start a real foreground action, leaving any earlier suspended plan alone.
+	{
+		using namespace PlanPoolExperiment;
+		const bool bFirst = Stage == 30;
+		if (bFirst)
+		{
+			const int32 Idle = WaitIdle(ContinuityInterruptions, true);
+			if (Idle == 0) { return; }
+			if (Idle < 0) { Next(37); return; }
+			if (!LoadPlanPoolExperimentScenario(ContinuityInterruptions, ScenarioSeed, true, Lines))
+			{
+				Record(TEXT("load live interruption trial"), TEXT("FAIL"), FString::Join(Lines, TEXT(" | ")));
+				Next(37);
+				return;
+			}
+		}
+		if (!bFirst && (!CanRunAutonomy() || IsTrialAwaitingDialogue())
+			&& Now - PlanPoolValidationAutoStageStart < 20.0)
+		{
+			return;
+		}
+		Lines.Reset();
+		const bool bStarted = (bFirst ? SuspendedPlans.IsEmpty()
+			: SuspendedPlans.Num() == 1 && SuspendedPlans[0].PlanID == ContinuityWaterID)
+			&& StartPlanPoolInterruptTrialActivity(bFirst ? 1 : 2, Lines);
+		if (!bStarted)
+		{
+			Record(bFirst ? TEXT("start foreground watering") : TEXT("start counter while water is suspended"),
+				TEXT("FAIL"), FString::Join(Lines, TEXT(" | ")));
+			ResetPlanPoolExperiment(Lines);
+			Next(37);
+			return;
+		}
+		PlanPoolValidationAutoWake = 0.0;
+		Next(Stage + 1);
+		return;
+	}
+	case 31: case 33: // Wait for real work and use the same dialogue handlers as normal play.
+	{
+		using namespace PlanPoolExperiment;
+		const bool bFirst = Stage == 31;
+		const bool bManual = PlanPoolValidationRun == EPlanPoolValidationRun::PlayerInterruptions;
+		const int32 ExpectedPlanID = bFirst ? ContinuityWaterID : ContinuityCounterID;
+		const TCHAR* Label = bFirst ? TEXT("first interruption preserved watering") : TEXT("second interruption kept both plans");
+		const int32 Index = FindSuspendedPlanIndexByID(ExpectedPlanID);
+		if (SuspendedPlans.IsValidIndex(Index))
+		{
+			const FNPCSuspendedPlan& Suspended = SuspendedPlans[Index];
+			const bool bDialogueStop = Suspended.InterruptionReason == TEXT("player_interaction")
+				|| Suspended.InterruptionReason == TEXT("embodied_response_stop")
+				|| Suspended.InterruptionReason == TEXT("embodied_response_transition");
+			const int32 EarlierIndex = FindSuspendedPlanIndexByID(ContinuityWaterID);
+			const bool bEarlierPlanKept = bFirst || (SuspendedPlans.IsValidIndex(EarlierIndex)
+				&& SuspendedPlans[EarlierIndex].UnfinishedWaterPlantID == ContinuityPlant
+				&& SuspendedPlans[EarlierIndex].Plan.InterruptedStepProgress > 0.0f
+				&& SuspendedPlans[EarlierIndex].ResumeCount == 0);
+			const bool bPassed = bDialogueStop && PlanPoolTrialConversationPlanID == ExpectedPlanID
+				&& SuspendedPlans.Num() == (bFirst ? 1 : 2) && bEarlierPlanKept
+				&& Suspended.Plan.InterruptedStepProgress > 0.0f
+				&& (!bFirst || Suspended.UnfinishedWaterPlantID == ContinuityPlant)
+				&& ActivePlan.Status == ENPCAutonomyPlanStatus::None;
+			const FString Detail = FString::Printf(TEXT("plan_id=%d reason=%s conversation_plan_id=%d progress=%.3f pool=%d"),
+				ExpectedPlanID, *Suspended.InterruptionReason, PlanPoolTrialConversationPlanID,
+				Suspended.Plan.InterruptedStepProgress, SuspendedPlans.Num());
+			Record(Label, bPassed ? TEXT("PASS") : TEXT("FAIL"), Detail);
+			RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_interruption_observed"), nullptr,
+				bManual ? TEXT("manual") : TEXT("auto"), Detail, 0.0);
+			if (!bPassed)
+			{
+				ResetPlanPoolExperiment(Lines);
+			}
+			Next(bPassed ? Stage + 1 : 37);
+			return;
+		}
+		if (ActivePlanID != ExpectedPlanID || !bActivityRunning || Now - PlanPoolValidationAutoStageStart > 120.0)
+		{
+			Record(Label, TEXT("FAIL"), TEXT("work ended or timed out without the expected dialogue suspension; retry the trial"));
+			ResetPlanPoolExperiment(Lines);
+			Next(37);
+			return;
+		}
+		const bool bWorkStarted = bFirst ? WateringAddedMoisture >= 2.0f
+			: ActionQueueComponent && ActionQueueComponent->GetAutonomyWorkProgress() >= 0.10f;
+		if (bWorkStarted && PlanPoolValidationAutoWake == 0.0)
+		{
+			PlanPoolValidationAutoWake = Now;
+			const FString Prompt = bFirst ? TEXT("1/2 Watering: ask her to stop now.")
+				: TEXT("2/2 Organizing the counter: ask her to stop now.");
+			if (bManual)
+			{
+				Log(Prompt);
+				if (GEngine) { GEngine->AddOnScreenDebugMessage(-1, 8.0f, FColor::Cyan, Prompt); }
+			}
+			else
+			{
+				HandleInteractiveLLMRequestStarted();
+				bPendingPlayerSpeechStartle = false; // This test controls interruption, not the random startle reaction.
+				FNPCEmbodiedResponseSignal Signal;
+				Signal.BaseActionPolicy = TEXT("stop");
+				Signal.Reason = TEXT("continuity_validation_simulated_reply");
+				HandleEmbodiedResponseRequested(Signal);
+			}
+		}
+		return;
+	}
+	case 34: case 35: case 36:
+	{
+		using namespace PlanPoolExperiment;
+		const bool bInitialRecovery = Stage == 34;
+		const bool bBothDone = Stage == 36;
+		const bool bBusy = !CanRunAutonomy() || ActivePlan.Status != ENPCAutonomyPlanStatus::None
+			|| IsTrialAwaitingDialogue();
+		if (bBusy && Now - PlanPoolValidationAutoStageStart < 120.0) { return; }
+
+		const bool bWaterComplete = PlanPoolExperimentCompletedGoals.Contains(ContinuityWaterID);
+		const bool bCounterComplete = PlanPoolExperimentCompletedGoals.Contains(ContinuityCounterID);
+		const AWaterablePlantActor* Plant = FindPlant(World, ContinuityPlant);
+		const bool bValid = !bBusy && Plant && (bInitialRecovery
+			? SuspendedPlans.Num() == 2 && Plant->NeedsWater()
+			: bWaterComplete && !Plant->NeedsWater() && (bBothDone
+				? bCounterComplete && SuspendedPlans.IsEmpty()
+				: !bCounterComplete && SuspendedPlans.Num() == 1 && SuspendedPlans[0].PlanID == ContinuityCounterID));
+		const TCHAR* Label = bInitialRecovery ? TEXT("recover water after two interruptions")
+			: (bBothDone ? TEXT("both plans genuinely completed") : TEXT("recover retained counter after watering"));
+		bool bPassed = bValid;
+		if (bValid && !bBothDone)
+		{
+			if (bInitialRecovery)
+			{
+				// Normalize the service release after the scripted interactions; the dialogue did not have to say it.
+				ReleaseSuspendedPlan(TEXT("continuity_validation_end_of_interactions"), 0.0f);
+			}
+			bPassed = ResolvePlanPoolExperimentLocal(true, Lines)
+				&& bActivityRunning && ActivePlanID == (bInitialRecovery ? ContinuityWaterID : ContinuityCounterID);
+		}
+		const FString Detail = FString::Printf(TEXT("water_done=%d counter_done=%d pool=%d busy=%d %s"),
+			bWaterComplete, bCounterComplete, SuspendedPlans.Num(), bBusy, *FString::Join(Lines, TEXT(" | ")));
+		Record(Label, bPassed ? TEXT("PASS") : TEXT("FAIL"), Detail);
+		RecordPlanPoolExperimentEvent(TEXT("plan_pool_continuity_checkpoint"), nullptr, TEXT("execute"), Detail, 0.0);
+		if (!bPassed || bBothDone)
+		{
+			Lines.Reset();
+			ResetPlanPoolExperiment(Lines);
+			Next(37);
+			return;
+		}
+		Next(Stage + 1);
+		return;
+	}
 	default:
 	{
 		World->GetTimerManager().ClearTimer(PlanPoolValidationAutoTimer);
@@ -1414,23 +2180,63 @@ void UNPCAutonomyComponent::TickPlanPoolValidationAuto()
 		{
 			Skipped += Line.Contains(TEXT(" SKIPPED ")) ? 1 : 0;
 		}
+		const TCHAR* Overall = bPlanPoolValidationAutoFailed ? TEXT("FAIL") : (Skipped > 0 ? TEXT("INCOMPLETE") : TEXT("PASS"));
+		const bool bInterruptionTrial = PlanPoolValidationRun == EPlanPoolValidationRun::PlayerInterruptions
+			|| PlanPoolValidationRun == EPlanPoolValidationRun::SimulatedInterruptions;
 		Log(FString::Printf(
 			TEXT("overall: %s (checks=%d skipped=%d)"),
-			bPlanPoolValidationAutoFailed ? TEXT("FAIL") : (Skipped > 0 ? TEXT("PASS with skipped steps") : TEXT("PASS")),
+			Overall,
 			PlanPoolValidationAutoResults.Num(),
 			Skipped));
 		RecordPlanPoolValidationEvent(
-			TEXT("plan_pool_validation_auto_finished"),
+			bInterruptionTrial ? TEXT("plan_pool_continuity_interruptions_finished")
+				: (PlanPoolValidationRun == EPlanPoolValidationRun::Continuity ? TEXT("plan_pool_continuity_validation_finished") : TEXT("plan_pool_validation_auto_finished")),
 			FString::Join(PlanPoolValidationAutoResults, TEXT(" || ")));
 		if (GEngine)
 		{
 			GEngine->AddOnScreenDebugMessage(
 				-1,
 				15.0f,
-				bPlanPoolValidationAutoFailed ? FColor::Red : FColor::Green,
-				FString::Printf(TEXT("[PlanPoolValidation] auto run finished: %s (see log)"), bPlanPoolValidationAutoFailed ? TEXT("FAIL") : TEXT("PASS")));
+				bPlanPoolValidationAutoFailed ? FColor::Red : (Skipped > 0 ? FColor::Orange : FColor::Green),
+				FString::Printf(TEXT("[PlanPoolValidation] %s finished: %s (see log)"),
+					bInterruptionTrial ? TEXT("continuity interruptions")
+						: (PlanPoolValidationRun == EPlanPoolValidationRun::Continuity ? TEXT("continuity validation") : TEXT("auto run")), Overall));
 		}
 		return;
 	}
 	}
+}
+
+void UNPCAutonomyComponent::GetPlanPoolScenarioSet(
+	const FString& SetId,
+	TArray<FString>& OutScenarioIds,
+	FString& OutSetVersion) const
+{
+	OutScenarioIds.Reset();
+	OutSetVersion.Reset();
+	for (const PlanPoolExperiment::FFixture& Fixture : PlanPoolExperiment::GetFixtures())
+	{
+		if (Fixture.SetId.Equals(SetId, ESearchCase::IgnoreCase))
+		{
+			OutScenarioIds.Add(Fixture.Id);
+			OutSetVersion = Fixture.SetVersion;
+		}
+	}
+}
+
+bool UNPCAutonomyComponent::GetPlanPoolScenarioInfo(
+	const FString& ScenarioId,
+	FString& OutSetId,
+	FString& OutSetVersion,
+	FString& OutUtterance) const
+{
+	const PlanPoolExperiment::FFixture* Fixture = PlanPoolExperiment::FindFixture(ScenarioId);
+	if (!Fixture)
+	{
+		return false;
+	}
+	OutSetId = Fixture->SetId;
+	OutSetVersion = Fixture->SetVersion.IsEmpty() ? FString(PlanPoolExperiment::ScenarioVersion) : Fixture->SetVersion;
+	OutUtterance = Fixture->ContextNote;
+	return true;
 }

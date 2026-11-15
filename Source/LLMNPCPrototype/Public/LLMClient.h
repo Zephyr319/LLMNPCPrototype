@@ -89,6 +89,16 @@ DECLARE_MULTICAST_DELEGATE_OneParam(
 
 DECLARE_MULTICAST_DELEGATE(FOnInteractiveReplyFinishedNative);
 
+// Plan-pool arbitration (D-009 research): RequestId, transport/parse success, clean JSON content or error text,
+// prompt tokens, completion tokens.
+DECLARE_DELEGATE_FiveParams(
+    FOnPlanArbitrationCompleteNative,
+    int32,
+    bool,
+    const FString&,
+    int32,
+    int32);
+
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_NineParams(
     FOnStrategyResultReceived,
     const FString&,
@@ -160,6 +170,13 @@ public:
 
     UFUNCTION(BlueprintCallable, Category = "LLM|Memory")
     int32 SendMemoryAppraisalMessage(const FString& ContextJson);
+
+    // Plan-pool arbitration request (research experiment only). Own request-id counter, so it never replaces
+    // the planning or memory-appraisal request ids. OnComplete always fires once (success, HTTP error, timeout or
+    // unparsable content). Returns the request id, or 0 when nothing was sent (OnComplete is then not called).
+    int32 SendPlanArbitrationMessage(const FString& ContextJson, FOnPlanArbitrationCompleteNative OnComplete);
+    // Version of the arbitration system prompt; recorded in every request context, research event and batch CSV.
+    static const TCHAR* GetPlanArbitrationPromptVersion() { return TEXT("arb_prompt_v3"); }
 
     UFUNCTION(BlueprintCallable, Category = "TTS")
     void SpeakDirectText(const FString& Text);
@@ -273,6 +290,7 @@ private:
     FString DeferredStrategyActionItem;
     int32 DeferredStrategyActionQuantity;
     int32 DeferredStrategyRequestId;
+    int32 PlanArbitrationRequestCounter = 0;
 
     void OnOpenAINormalResponseReceived(
         FHttpRequestPtr Request,

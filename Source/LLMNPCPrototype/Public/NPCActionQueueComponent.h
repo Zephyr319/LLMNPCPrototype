@@ -66,6 +66,8 @@ struct FNPCQueuedAction
 	// cross-fade from it instead of the body popping back to the standing base pose in between.
 	float AnimationEarlyFinishSeconds = 0.0f;
 
+	bool bTracksAutonomyWork = false;
+
 	UStaticMesh* HeldPropMesh = nullptr;
 
 	FName HeldPropSocketName = FName(TEXT("RightHand"));
@@ -394,6 +396,9 @@ public:
 			&& (bQueuedAnimationInProgress || CurrentAction.ActionType == ENPCQueuedActionType::Wait);
 	}
 
+	void EnqueueAutonomyWork(UAnimSequenceBase* Animation, FName SlotName, float PlayRate, float FallbackSeconds);
+	float GetAutonomyWorkProgress() const;
+
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "NPC Action Queue|Seat")
 	bool IsNPCSeated() const;
 
@@ -472,6 +477,7 @@ private:
 	FTimerHandle WaitTimerHandle;
 
 	FTimerHandle QueuedAnimationTimerHandle;
+	bool bAutonomyWorkCompleted = false;
 
 	UPROPERTY(Transient)
 	UAnimMontage* ActiveQueuedAnimationMontage;

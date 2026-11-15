@@ -56,6 +56,21 @@ plan within the options the gate allows, may override the scores, and every over
 out-of-range or failed LLM answer falls back to the local default. The LLM call is skipped only when
 there is a single ready plan and the local default is also "resume". The pool has a small fixed capacity.
 
-Status: partially implemented. The three-entry pool, per-plan feasibility gates, concern evidence, temporary
-local resolver, scenario injector and validation helpers are implemented and PIE-tested. Normal play still uses
-the temporary local resolver. LLM / hybrid arbitration and its fallback / override logging are not implemented.
+Allowed outcomes per gate (refined 2026-11-14): Invalid = none (abandoned locally); Blocked = keep suspended /
+abandon; StepsBroken = replan / keep suspended / abandon; Ready = resume / keep suspended / abandon. Replan means
+"the goal is still worth finishing but the current steps can no longer be executed", so it is allowed only for
+StepsBroken; a Ready plan that should wait is kept suspended. An answer outside these sets is rejected as a whole
+(`outcome_not_allowed`) and the local default is used; it is never repaired into another outcome. Reason: in the
+pre-experiment the model without scores labelled 3 of 20 Ready plans "replan" (pre-experiment semantic ambiguity
+that led to this explicit rule; not a final experimental result).
+
+Execution refinement (2026-11-14): experiment-only execute applies a validated whole-pool result only after a second
+full context preflight. Stale / changed-context answers never execute a fallback. Same-context transport or validation
+failures execute the saved local default. Any result containing replan cancels the whole operation until real replanning
+exists. Keep / abandon are applied before a single resume; resume uses the production start / failure-cooldown path.
+
+Status: partially implemented. The three-entry pool, per-plan feasibility gates, concern evidence, temporary local
+resolver, scenario injector and validation helpers are implemented and PIE-tested. LLM / hybrid dry-run is implemented
+and rule-validated (39/39). Experiment-only execute v1 is built and passed its PIE regression (12/12);
+replan execution and integration into normal play are not implemented, so normal play still uses the temporary local
+resolver.

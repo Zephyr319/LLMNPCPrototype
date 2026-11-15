@@ -28,7 +28,7 @@ public class LLMNPCPrototype : ModuleRules
 
         });
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.AddRange(new string[] { "NavigationSystem" });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"LLMNPCPrototype",
