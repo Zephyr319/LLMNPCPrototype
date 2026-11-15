@@ -24,8 +24,8 @@ with none skipped (see below).
   formal exports, the five formal batch manifests/decision CSVs, all 84 research JSONL logs, the source
   / tool files and the DLL. `Saved/` is git-ignored, so this manifest is the only versioned record of
   the data. Code timestamps confirm the current working tree is the collection code (last code edit
-  00:03 JST, DLL 00:07, formal batches 00:46-02:33). The working tree is NOT committed yet; record the
-  commit hash in the manifest and draft once committed.
+  00:03 JST, DLL 00:07, formal batches 00:46-02:33). Collection code is committed as `a22b115` (assets excluded: 1873 are LFS-attribute phantoms with identical bytes;
+  one real change, `Map_RestaurantDemo` external actor `1/RW/TLWP4V2BYT4SCYF74Q6BFY`, is left uncommitted because LFS quota is exhausted).
 - Every result number in the handoff was recomputed from the frozen CSVs and matched.
 - New observations from the frozen data, recorded in `Docs/PAPER_D009_DRAFT.md`:
   hybrid's first decision copied the local default (resume the old task first) in 11/20 water trials

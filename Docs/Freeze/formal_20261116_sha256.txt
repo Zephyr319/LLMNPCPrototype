@@ -1,5 +1,6 @@
 # Formal D-009 dataset freeze, generated 2026-11-16 JST. Format: sha256 *path (sha256sum -c compatible)
 # git HEAD: 2f4069f654cb8ea8926919e651357e896f4cda5f; formal code = HEAD + the uncommitted working-tree files hashed below
+# Formal code committed as a22b115 (2026-11-16); its tree contains the hashed Source/Tools files (LF-normalized in git).
 # Last code edit 2026-11-16 00:03 JST, DLL built 00:07, run_formal_batch.py 00:40; formal batches 00:46-02:33 JST
 ## exports
 b9f1d84fb5a0e463fb192229a421ac21aa61203276b283d7b194b0c2e0ea3408 *Saved/PlanPoolBatch/formal_three_mode_trials_20261116.csv
