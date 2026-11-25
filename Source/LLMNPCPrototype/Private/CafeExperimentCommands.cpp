@@ -493,7 +493,7 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationAbortExecuteA
 
 static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationBatchCommand(
 	TEXT("Cafe.PlanPool.Arbitration.Batch"),
-	TEXT("Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel> <N> [llm|hybrid|both] [offline] : dry-run research batch; even N balances the two candidate orders. Writes detail and per-order summary CSVs in Saved/PlanPoolBatch. offline = synthetic answers, no network."),
+	TEXT("Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel|urgency_v1> <N> [llm|hybrid|both] [offline] : dry-run research batch; even N balances the two candidate orders. Writes detail and per-order summary CSVs in Saved/PlanPoolBatch. offline = synthetic answers, no network."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		UNPCAutonomyComponent* Autonomy = FindAutonomyForPlanPool();
@@ -503,7 +503,7 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolArbitrationBatchCommand(
 		}
 		if (Args.Num() < 2 || !Args[1].IsNumeric())
 		{
-			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel> <N> [llm|hybrid|both] [offline]") }, TEXT("PlanPoolArbitration"));
+			PrintPlanPoolLines({ TEXT("usage: Cafe.PlanPool.Arbitration.Batch <scenario|all|defer_cancel|urgency_v1> <N> [llm|hybrid|both] [offline]") }, TEXT("PlanPoolArbitration"));
 			return;
 		}
 		FString Mode = TEXT("both");
@@ -561,5 +561,60 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlanPoolScenarioResetCommand(
 			TArray<FString> Lines;
 			Autonomy->ResetPlanPoolExperiment(Lines);
 			PrintPlanPoolLines(Lines);
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafeStepSwitchCommand(
+	TEXT("Cafe.StepSwitch.Test"), TEXT("Cafe.StepSwitch.Test <yield_now|finish_step_then_yield|local_score> <remaining:0.1..6,wait-up-to-20> [delay=2] [wait|animation|water] [last]. Experiment only; no API."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*)
+	{
+		UNPCAutonomyComponent* A = FindAutonomyForPlanPool(); if (!A) { return; }
+		TArray<FString> Lines;
+		if (Args.Num() < 2 || !Args[1].IsNumeric() || (Args.Num() > 2 && !Args[2].IsNumeric()))
+		{ Lines.Add(TEXT("usage: Cafe.StepSwitch.Test policy remaining [delay=2] [wait|animation|water] [last]")); }
+		else { A->StartStepSwitchExperiment(Args[0], FCString::Atof(*Args[1]), Args.Num()>2 ? FCString::Atof(*Args[2]) : 2.0f,
+			Args.Num()>3 ? Args[3] : TEXT("wait"), Args.Contains(TEXT("last")), Lines); }
+		PrintPlanPoolLines(Lines, TEXT("StepSwitch"));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GCafeStepSwitchArbitrateCommand(
+	TEXT("Cafe.StepSwitch.Arbitrate"),
+	TEXT("Cafe.StepSwitch.Arbitrate <local|llm|hybrid> <remaining:0.1..6,wait-up-to-20> <wait|animation|water> <urgent|normal|relaxed|later|say=TEXT> [last] "
+		"[inject=KIND] [inject_delay=2] [prompt=v1|v2|v3|v4|v5|v6 (default v3)]. Experiment only. llm/hybrid without inject= sends exactly ONE real model request."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld*)
+	{
+		UNPCAutonomyComponent* A = FindAutonomyForPlanPool(); if (!A) { return; }
+		TArray<FString> Lines;
+		FString Inject;
+		float InjectDelay = 2.0f;
+		int32 PromptVersion = 3; // step_switch_prompt_v3 / context_v3 by default; prompt=v2|v1 reproduce the frozen pairs.
+		bool bLast = false, bArgsOk = Args.Num() >= 4 && Args[1].IsNumeric();
+		for (int32 I = 4; bArgsOk && I < Args.Num(); ++I)
+		{
+			if (Args[I] == TEXT("last")) { bLast = true; }
+			else if (Args[I] == TEXT("prompt=v1")) { PromptVersion = 1; }
+			else if (Args[I] == TEXT("prompt=v2")) { PromptVersion = 2; }
+			else if (Args[I] == TEXT("prompt=v3")) { PromptVersion = 3; }
+			else if (Args[I] == TEXT("prompt=v4")) { PromptVersion = 4; }
+			else if (Args[I] == TEXT("prompt=v5")) { PromptVersion = 5; }
+			else if (Args[I] == TEXT("prompt=v6")) { PromptVersion = 6; }
+			else if (Args[I].StartsWith(TEXT("inject="))) { Inject = Args[I].Mid(7); }
+			else if (Args[I].StartsWith(TEXT("inject_delay=")) && Args[I].Mid(13).IsNumeric()) { InjectDelay = FCString::Atof(*Args[I].Mid(13)); }
+			else { bArgsOk = false; }
+		}
+		if (!bArgsOk)
+		{ Lines.Add(TEXT("usage: Cafe.StepSwitch.Arbitrate local|llm|hybrid remaining wait|animation|water urgent|normal|relaxed|later|say=TEXT [last] [inject=KIND] [inject_delay=S] [prompt=v1|v2|v3|v4|v5|v6]")); }
+		else { A->StartStepSwitchArbitration(Args[0], FCString::Atof(*Args[1]), Args[2], bLast, Args[3], Inject, InjectDelay, PromptVersion, Lines); }
+		PrintPlanPoolLines(Lines, TEXT("StepSwitch"));
+	}));
+
+static FAutoConsoleCommand GCafeStepSwitchAbort(TEXT("Cafe.StepSwitch.Abort"), TEXT("Abort the step-switch experiment and reset its fixture."),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		if (UNPCAutonomyComponent* A = FindAutonomyForPlanPool())
+		{
+			if (!A->IsStepSwitchFixtureLoaded()) { PrintPlanPoolLines({ TEXT("no step-switch fixture loaded") }, TEXT("StepSwitch")); return; }
+			A->AbortStepSwitchExperiment(TEXT("user_abort"));
+			TArray<FString> Lines; A->ResetPlanPoolExperiment(Lines); PrintPlanPoolLines(Lines, TEXT("StepSwitch"));
 		}
 	}));

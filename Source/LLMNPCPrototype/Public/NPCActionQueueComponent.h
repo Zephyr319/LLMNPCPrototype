@@ -398,6 +398,9 @@ public:
 
 	void EnqueueAutonomyWork(UAnimSequenceBase* Animation, FName SlotName, float PlayRate, float FallbackSeconds);
 	float GetAutonomyWorkProgress() const;
+	// Experiment-only caller; never clears the queue or restarts a montage.
+	float GetWorkSecondsRemaining(bool bIncludeWaterWork = false) const;
+	bool SetWorkPausedForExperiment(bool bPause, bool bIncludeWaterWork = false);
 
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "NPC Action Queue|Seat")
 	bool IsNPCSeated() const;

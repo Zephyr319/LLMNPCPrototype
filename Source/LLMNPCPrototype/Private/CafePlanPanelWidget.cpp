@@ -14,6 +14,16 @@
 namespace
 {
 	constexpr float PanelPadding = 18.0f;
+
+	// Presentation only: keep the frozen experiment's original goals in snapshots, prompts and logs.
+	FString GoalForDisplay(const FString& Goal)
+	{
+		if (Goal == TEXT("给 Plant_03 浇水")) { return TEXT("Plant_03 に水をやる"); }
+		if (Goal == TEXT("完成手头的备品检查")) { return TEXT("作業中の備品確認を終える"); }
+		if (Goal == TEXT("按顾客要求整理吧台")) { return TEXT("お客様の依頼でカウンターを整理する"); }
+		if (Goal == TEXT("整理吧台")) { return TEXT("カウンターを整理する"); }
+		return Goal;
+	}
 }
 
 TSharedRef<SWidget> UCafePlanPanelWidget::RebuildWidget()
@@ -133,45 +143,45 @@ void UCafePlanPanelWidget::RefreshContent()
 	const UNPCAutonomyComponent* Autonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
 	if (!Autonomy)
 	{
-		AddLine(TEXT("计划执行列表 [P 关闭]"), Cyan, 20);
-		AddLine(TEXT("没有找到 NPC 自主组件。"), Orange);
+		AddLine(TEXT("計画一覧 [P：閉じる]"), Cyan, 20);
+		AddLine(TEXT("NPC の自律行動コンポーネントが見つかりません。"), Orange);
 		return;
 	}
 
 	FNPCPlanPanelData Data;
 	Autonomy->GetPlanPanelData(Data);
 
-	AddLine(FString::Printf(TEXT("计划执行列表    [P 关闭]    条件: %s"), *Data.Condition), Cyan, 20);
+	AddLine(FString::Printf(TEXT("計画一覧 [P：閉じる]　条件: %s"), *Data.Condition), Cyan, 20);
 
-	FString StatusText = TEXT("无计划");
+	FString StatusText = TEXT("計画なし");
 	FLinearColor StatusColor = Dim;
 	if (Data.Status == ENPCAutonomyPlanStatus::Active)
 	{
-		StatusText = TEXT("进行中");
+		StatusText = TEXT("実行中");
 		StatusColor = Green;
 	}
 	else if (Data.Status == ENPCAutonomyPlanStatus::Suspended)
 	{
-		StatusText = Data.bWaitingForRelease ? TEXT("已挂起（等待放行）") : TEXT("已挂起");
+		StatusText = Data.bWaitingForRelease ? TEXT("保留中（再開許可待ち）") : TEXT("保留中");
 		StatusColor = Orange;
 	}
-	AddLine(FString::Printf(TEXT("计划状态: %s"), *StatusText), StatusColor, 18, 8.0f);
+	AddLine(FString::Printf(TEXT("計画状態: %s"), *StatusText), StatusColor, 18, 8.0f);
 	AddLine(
 		FString::Printf(
-			TEXT("服务状态: %s    活动: %s%s"),
+			TEXT("接客状態: %s　行動: %s%s"),
 			*Data.ServiceState,
-			Data.CurrentActivity.IsEmpty() ? TEXT("空闲") : *Data.CurrentActivity,
+			Data.CurrentActivity.IsEmpty() ? TEXT("待機中") : *Data.CurrentActivity,
 			Data.bDecisionPending ? TEXT("    (LLM 思考中)") : TEXT("")),
 		White);
 	if (Data.OrderWaitSilenceSeconds > 0.0)
 	{
-		AddLine(FString::Printf(TEXT("等点单沉默: %.0f 秒"), Data.OrderWaitSilenceSeconds), White);
+		AddLine(FString::Printf(TEXT("注文待ちの無言時間: %.0f 秒"), Data.OrderWaitSilenceSeconds), White);
 	}
 
 	if (Data.Status != ENPCAutonomyPlanStatus::None)
 	{
-		AddLine(FString::Printf(TEXT("目标: %s"), *Data.Goal), White, 15, 8.0f);
-		AddLine(FString::Printf(TEXT("触发: %s    承诺度: %s"), *Data.Trigger, *Data.Commitment), Dim);
+		AddLine(FString::Printf(TEXT("目標: %s"), *GoalForDisplay(Data.Goal)), White, 15, 8.0f);
+		AddLine(FString::Printf(TEXT("きっかけ: %s　コミットメント: %s"), *Data.Trigger, *Data.Commitment), Dim);
 		for (int32 Index = 0; Index < Data.Steps.Num(); ++Index)
 		{
 			const bool bDone = Index < Data.CurrentStepIndex;
@@ -185,7 +195,7 @@ void UCafePlanPanelWidget::RefreshContent()
 		{
 			AddLine(
 				FString::Printf(
-					TEXT("计划挂念: %.0f（保留线 %.0f）  %s"),
+					TEXT("計画スコア: %.0f（保持基準 %.0f）  %s"),
 					Data.PlanConcern,
 					Data.PlanKeepThreshold,
 					*Data.PlanConcernBreakdown),
@@ -194,26 +204,26 @@ void UCafePlanPanelWidget::RefreshContent()
 	}
 	if (!Data.LastFailureReason.IsEmpty())
 	{
-		AddLine(FString::Printf(TEXT("上次步骤失败: %s"), *Data.LastFailureReason), Orange);
+		AddLine(FString::Printf(TEXT("直近のステップ失敗: %s"), *Data.LastFailureReason), Orange);
 	}
 
 	if (!Data.ExperimentScenarioId.IsEmpty())
 	{
 		AddLine(
 			FString::Printf(
-				TEXT("Experiment: %s    Seed: %d    Frozen: %s    Injected Plans: %d%s"),
+				TEXT("実験: %s　シード: %d　固定: %s　注入計画: %d%s"),
 				*Data.ExperimentScenarioId,
 				Data.ExperimentSeed,
-				Data.bExperimentFrozen ? TEXT("Yes") : TEXT("No"),
+				Data.bExperimentFrozen ? TEXT("はい") : TEXT("いいえ"),
 				Data.ExperimentInjectedPlanCount,
-				Data.bExperimentExecuted ? TEXT("    (executed)") : TEXT("")),
+				Data.bExperimentExecuted ? TEXT("    （実行済み）") : TEXT("")),
 			Orange,
 			15,
 			12.0f);
 	}
 	AddLine(
 		FString::Printf(
-			TEXT("挂起计划池    %d / %d"),
+			TEXT("保留計画プール    %d / %d"),
 			Data.SuspendedPlans.Num(),
 			Data.MaxSuspendedPlans),
 		Cyan,
@@ -221,45 +231,45 @@ void UCafePlanPanelWidget::RefreshContent()
 		12.0f);
 	if (Data.SuspendedPlans.IsEmpty())
 	{
-		AddLine(TEXT("  （没有挂起计划）"), Dim);
+		AddLine(TEXT("  （保留計画なし）"), Dim);
 	}
 	for (const FNPCSuspendedPlanPanelData& Plan : Data.SuspendedPlans)
 	{
-		const FString GateName = Plan.Gate == ENPCPlanGate::Invalid ? TEXT("失效")
-			: Plan.Gate == ENPCPlanGate::Blocked ? TEXT("被阻挡")
-			: Plan.Gate == ENPCPlanGate::StepsBroken ? TEXT("步骤失效")
-			: TEXT("可恢复");
+		const FString GateName = Plan.Gate == ENPCPlanGate::Invalid ? TEXT("無効")
+			: Plan.Gate == ENPCPlanGate::Blocked ? TEXT("実行不可")
+			: Plan.Gate == ENPCPlanGate::StepsBroken ? TEXT("手順無効")
+			: TEXT("再開可能");
 		const FLinearColor PlanColor = Plan.Gate == ENPCPlanGate::Ready
 			? Green
 			: Plan.Gate == ENPCPlanGate::Invalid ? Orange : Yellow;
-		const FString OutcomeName = Plan.LastOutcome == ENPCPlanOutcome::Resume ? TEXT("恢复")
-			: Plan.LastOutcome == ENPCPlanOutcome::Abandon ? TEXT("放弃")
-			: Plan.LastOutcome == ENPCPlanOutcome::Replan ? TEXT("重规划")
+		const FString OutcomeName = Plan.LastOutcome == ENPCPlanOutcome::Resume ? TEXT("再開")
+			: Plan.LastOutcome == ENPCPlanOutcome::Abandon ? TEXT("中止")
+			: Plan.LastOutcome == ENPCPlanOutcome::Replan ? TEXT("再計画")
 			: TEXT("保留");
 		AddLine(
 			FString::Printf(
 				TEXT("  %s#%d  %s  [%s]  %.0f  → %s%s"),
-				Plan.bInjectedByExperiment ? TEXT("[实验] ") : TEXT(""),
+				Plan.bInjectedByExperiment ? TEXT("[実験] ") : TEXT(""),
 				Plan.PlanID,
-				*Plan.Goal,
+				*GoalForDisplay(Plan.Goal),
 				*GateName,
 				Plan.ConcernScore,
 				*OutcomeName,
-				Plan.bReleased ? TEXT("  [已放行]") : TEXT("")),
+				Plan.bReleased ? TEXT("  [再開許可済み]") : TEXT("")),
 			PlanColor);
 		FString RetryText;
 		if (Plan.ResumeFailureCount > 0)
 		{
 			RetryText = Plan.RetrySecondsRemaining > 0.0f
 				? FString::Printf(
-					TEXT("    恢复失败 %d 次，%.0f 秒后重试"),
+					TEXT("    再開失敗 %d 回、%.0f 秒後に再試行"),
 					Plan.ResumeFailureCount,
 					Plan.RetrySecondsRemaining)
-				: FString::Printf(TEXT("    恢复失败 %d 次"), Plan.ResumeFailureCount);
+				: FString::Printf(TEXT("    再開失敗 %d 回"), Plan.ResumeFailureCount);
 		}
 		AddLine(
 			FString::Printf(
-				TEXT("      当前: %s    中断: %s    判定: %s    已恢复 %d 次%s"),
+				TEXT("      現在: %s　中断: %s　判定: %s　再開 %d 回%s"),
 				Plan.CurrentStep.IsEmpty() ? TEXT("-") : *Plan.CurrentStep,
 				*Plan.InterruptionReason,
 				*Plan.GateReason,
@@ -270,14 +280,14 @@ void UCafePlanPanelWidget::RefreshContent()
 	}
 
 	AddLine(
-		FString::Printf(TEXT("挂念    压力 %.0f / 触发线 %.0f"), Data.Pressure, Data.TriggerPressure),
+		FString::Printf(TEXT("懸案　プレッシャー %.0f / 発動基準 %.0f"), Data.Pressure, Data.TriggerPressure),
 		Cyan,
 		18,
 		12.0f);
 	const int32 ConcernCount = FMath::Min(Data.Concerns.Num(), 5);
 	if (ConcernCount == 0)
 	{
-		AddLine(TEXT("  （没有挂念）"), Dim);
+		AddLine(TEXT("  （懸案なし）"), Dim);
 	}
 	for (int32 Index = 0; Index < ConcernCount; ++Index)
 	{
@@ -288,15 +298,15 @@ void UCafePlanPanelWidget::RefreshContent()
 				*Concern.Kind,
 				*Concern.Id,
 				Concern.Score,
-				Concern.bUnfinished ? TEXT(" [未完成]") : TEXT(""),
+				Concern.bUnfinished ? TEXT(" [未完了]") : TEXT(""),
 				*Concern.Detail),
 			Concern.bUnfinished ? Yellow : White);
 	}
 
-	AddLine(TEXT("最近事件"), Cyan, 18, 12.0f);
+	AddLine(TEXT("最近のイベント"), Cyan, 18, 12.0f);
 	if (Data.History.Num() == 0)
 	{
-		AddLine(TEXT("  （暂无）"), Dim);
+		AddLine(TEXT("  （まだありません）"), Dim);
 	}
 	const int32 FirstHistory = FMath::Max(Data.History.Num() - 8, 0);
 	for (int32 Index = Data.History.Num() - 1; Index >= FirstHistory; --Index)

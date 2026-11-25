@@ -9,3 +9,4 @@ Content/Characters/OriginalCafeMaid/** -filter -diff -merge
 Content/Blueprints/BP_LLM_NPC_VRM.uasset -filter -diff -merge
 Content/Blueprints/Cafe/DA_NPCAutonomyActionSet.uasset -filter -diff -merge
 Content/__ExternalActors__/RestaurantDemo/Maps/Map_RestaurantDemo/0/J3/7HJJNIGCWADQIBFA9EI6ZX.uasset -filter -diff -merge
+Content/__ExternalActors__/RestaurantDemo/Maps/Map_RestaurantDemo/1/RW/TLWP4V2BYT4SCYF74Q6BFY.uasset -filter -diff -merge

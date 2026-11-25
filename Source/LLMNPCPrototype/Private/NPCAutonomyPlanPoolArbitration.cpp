@@ -9,6 +9,12 @@
 #include "NPCAutonomyComponent.h"
 
 #include "Algo/Reverse.h"
+#include "CafeTargetPointActor.h"
+#include "FurnitureMarkerActor.h"
+#include "TableMarkerActor.h"
+#include "WaterablePlantActor.h"
+#include "NPCMoveToTableComponent.h"
+#include "EngineUtils.h"
 #include "CafeServiceManagerActor.h"
 #include "CafeWorldSnapshot.h"
 #include "CafeWorldSnapshotSubsystem.h"
@@ -32,8 +38,8 @@
 namespace PlanPoolArbitration
 {
 	constexpr int32 MaxCandidates = 3;
-	constexpr const TCHAR* ContextRevision = TEXT("completed_goals_v1");
-	constexpr const TCHAR* FormalContextRevision = TEXT("formal_task_facts_v1");
+	constexpr const TCHAR* ContextRevision = TEXT("urgency_task_facts_v1");
+	constexpr const TCHAR* FormalContextRevision = TEXT("formal_urgency_task_facts_v1");
 
 	bool ParseOutcome(const FString& Text, ENPCPlanOutcome& OutOutcome)
 	{
@@ -522,6 +528,78 @@ namespace PlanPoolArbitrationBatch
 	}
 }
 
+// Read-only estimate. This is not an animation seek or a promise about end-to-end navigation time.
+float UNPCAutonomyComponent::EstimatePlanArbitrationRemainingTime(
+	const FNPCSuspendedPlan& Record, float& OutWork, float& OutWalk) const
+{
+	OutWork = OutWalk = -1.0f;
+	if (!Record.Plan.Steps.IsValidIndex(Record.Plan.CurrentStepIndex) || !MaidNPCActor || !GetWorld()) { return -1.0f; }
+	const FString& Step = Record.Plan.Steps[Record.Plan.CurrentStepIndex];
+	const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(Step);
+	if (!Activity || Activity->ExecutionMode != ENPCAutonomyExecutionMode::BuiltInSequence
+		|| Step.Equals(TEXT("sit_with_player"), ESearchCase::IgnoreCase)) { return -1.0f; }
+	FVector Target = MaidNPCActor->GetActorLocation();
+	float ArrivalRadius = 180.0f;
+	bool bTargetKnown = Activity->TargetSceneTag.TrimStartAndEnd().IsEmpty();
+	const bool bWater = Step.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase);
+	if (bWater)
+	{
+		const FString ID = GetPlanPlantID(Record.Plan, Record.UnfinishedWaterPlantID);
+		for (TActorIterator<AWaterablePlantActor> It(GetWorld()); It; ++It)
+		{
+			if (It->PlantID.Equals(ID, ESearchCase::IgnoreCase) && !ID.IsEmpty())
+			{
+				if (WateringMoisturePerSecond <= 0.0f) { return -1.0f; }
+				OutWork = FMath::Max(It->NeedsWaterClearMoisture - It->GetMoisture(), 0.0f) / WateringMoisturePerSecond;
+				Target = It->GetPlantTargetLocation();
+				ArrivalRadius = FMath::Max(It->ApproachDistance + 40.0f, 140.0f);
+				bTargetKnown = true; break;
+			}
+		}
+		if (OutWork < 0.0f) { return -1.0f; }
+	}
+	else
+	{
+		UAnimSequenceBase* Animation = Activity->Animation.LoadSynchronous();
+		const float Duration = Animation
+			? Animation->GetPlayLength() / FMath::Max(FMath::Abs(Activity->AnimationPlayRate), KINDA_SMALL_NUMBER)
+			: FMath::Max(Activity->AnimationFallbackSeconds, 0.0f);
+		OutWork = Duration * (1.0f - FMath::Clamp(Record.Plan.InterruptedStepProgress, 0.0f, 1.0f));
+		const FString Tag = Activity->TargetSceneTag.TrimStartAndEnd();
+		auto HasWorkTag = [&Tag](const TArray<FString>& Tags)
+		{
+			return Tags.ContainsByPredicate([&Tag](const FString& Value) { return Value.Equals(Tag, ESearchCase::IgnoreCase); });
+		};
+		double BestDistance = TNumericLimits<double>::Max();
+		auto Consider = [&](const FVector& Location)
+		{
+			const double Distance = FVector::DistSquared2D(MaidNPCActor->GetActorLocation(), Location);
+			if (Distance < BestDistance) { Target = Location; BestDistance = Distance; bTargetKnown = true; }
+		};
+		if (!Tag.IsEmpty())
+		{
+			for (TActorIterator<AFurnitureMarkerActor> It(GetWorld()); It; ++It)
+			{ if (HasWorkTag(It->FurnitureTags)) { Consider(It->GetNPCStandTransform().GetLocation()); } }
+			for (TActorIterator<ACafeTargetPointActor> It(GetWorld()); It; ++It)
+			{ if (It->bIsAvailable && It->HasTagString(Tag)) { Consider(It->GetTargetTransform().GetLocation()); } }
+			for (TActorIterator<ATableMarkerActor> It(GetWorld()); It; ++It)
+			{ if (It->GetTableID().Equals(Tag, ESearchCase::IgnoreCase) || HasWorkTag(It->GetTableTags())) { Consider(It->GetActorLocation()); } }
+		}
+	}
+	if (!bTargetKnown) { return -1.0f; }
+	// Match IsMaidNearSceneTargetTag / IsMaidNearPlant. Straight-line travel excludes obstacles/turning.
+	const float Distance = FMath::Max(static_cast<float>(FVector::Dist2D(MaidNPCActor->GetActorLocation(), Target)) - ArrivalRadius, 0.0f);
+	OutWalk = 0.0f;
+	if (Distance > 0.0f)
+	{
+		const UNPCMoveToTableComponent* Move = MaidNPCActor->FindComponentByClass<UNPCMoveToTableComponent>();
+		const float Speed = Move ? (Move->bUseDynamicMoveSpeed ? Move->NormalMoveSpeed : Move->MoveSpeed) : 0.0f;
+		if (Speed <= 0.0f) { OutWalk = -1.0f; return -1.0f; }
+		OutWalk = Distance / Speed;
+	}
+	return OutWork + OutWalk;
+}
+
 void UNPCAutonomyComponent::BuildPlanArbitrationContext(FNPCPlanArbitrationRequest& Request)
 {
 	using namespace PlanPoolArbitration;
@@ -658,6 +736,17 @@ void UNPCAutonomyComponent::BuildPlanArbitrationContext(FNPCPlanArbitrationReque
 		Item->SetArrayField(TEXT("remaining_steps"), Remaining);
 		Item->SetStringField(TEXT("current_step"), Candidate->CurrentStep);
 		Item->SetStringField(TEXT("interruption_reason"), Record.InterruptionReason);
+		Item->SetNumberField(TEXT("action_progress"), FMath::Clamp(Record.Plan.InterruptedStepProgress, 0.0f, 1.0f));
+		float WorkSeconds = -1.0f, WalkSeconds = -1.0f;
+		const float RemainingSeconds = EstimatePlanArbitrationRemainingTime(Record, WorkSeconds, WalkSeconds);
+		auto SetEstimate = [&Item](const TCHAR* Key, float Value)
+		{
+			if (Value >= 0.0f && FMath::IsFinite(Value)) { Item->SetNumberField(Key, FMath::RoundToFloat(Value * 100.0f) / 100.0f); }
+			else { Item->SetField(Key, MakeShared<FJsonValueNull>()); }
+		};
+		SetEstimate(TEXT("seconds_to_finish"), RemainingSeconds);
+		SetEstimate(TEXT("remaining_work_seconds"), WorkSeconds);
+		SetEstimate(TEXT("return_walk_seconds"), WalkSeconds);
 		Item->SetNumberField(
 			TEXT("suspended_seconds"),
 			Record.SuspendedAtWorldTime >= 0.0 ? FMath::RoundToInt(FMath::Max(Now - Record.SuspendedAtWorldTime, 0.0)) : 0);
@@ -799,7 +888,8 @@ bool UNPCAutonomyComponent::StartPlanPoolArbitration(
 	static const TArray<FString> Kinds = {
 		TEXT("valid"), TEXT("keep_all"), TEXT("single_abandon"), TEXT("multi_resume"), TEXT("unknown_plan"), TEXT("gate_violation"),
 		TEXT("missing_candidate"), TEXT("duplicate_plan"), TEXT("bad_json"), TEXT("network_error"),
-		TEXT("ready_replan"), TEXT("steps_broken_resume"), TEXT("steps_broken_replan") };
+		TEXT("ready_replan"), TEXT("steps_broken_resume"), TEXT("steps_broken_replan"), TEXT("urgency_urgent"), TEXT("urgency_relaxed"),
+		TEXT("missing_urgency"), TEXT("invalid_urgency"), TEXT("number_urgency") };
 	if (bInjected && !Kinds.Contains(Kind))
 	{
 		OutLines.Add(FString::Printf(TEXT("rejected: unknown inject kind '%s' (%s)"), *Kind, *FString::Join(Kinds, TEXT(", "))));
@@ -897,6 +987,15 @@ bool UNPCAutonomyComponent::StartPlanPoolArbitration(
 			return false;
 		}
 		TArray<TSharedPtr<FJsonValue>> Decisions;
+		if (Kind == TEXT("missing_urgency") || Kind == TEXT("invalid_urgency") || Kind == TEXT("number_urgency"))
+		{
+			// Make a different, gate-legal choice so the test proves rejection of the whole answer,
+			// rather than coincidentally observing the same model and local outcomes.
+			for (const int32 ReadyID : ReadyIDs)
+			{
+				if (ReadyID != Request.LocalDecision.SelectedPlanID) { TargetID = ReadyID; TargetOutcome = TEXT("resume"); break; }
+			}
+		}
 		for (const int32 PlanID : Request.CandidateOrder)
 		{
 			const FNPCPlanPoolCandidateResult* Candidate = Request.LocalDecision.Candidates.FindByPredicate(
@@ -937,6 +1036,12 @@ bool UNPCAutonomyComponent::StartPlanPoolArbitration(
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetArrayField(TEXT("decisions"), Decisions);
 		Root->SetStringField(TEXT("summary"), FString::Printf(TEXT("injected:%s"), *Kind));
+		if (Kind != TEXT("missing_urgency"))
+		{
+			Root->SetStringField(TEXT("customer_urgency"), Kind == TEXT("urgency_urgent") ? TEXT("urgent")
+				: Kind == TEXT("urgency_relaxed") ? TEXT("relaxed") : Kind == TEXT("invalid_urgency") ? TEXT("critical") : TEXT("normal"));
+			if (Kind == TEXT("number_urgency")) { Root->SetNumberField(TEXT("customer_urgency"), 1); }
+		}
 		SyntheticContent = Kind == TEXT("bad_json") ? FString(TEXT("{\"decisions\": [ {\"plan_id\": 9001, \"outcome\": ")) : PlanPoolArbitration::SerializeJson(Root);
 		Request.RequestId = -(++PlanArbitrationInjectedCounter);
 		if (TargetID != 0)
@@ -1118,11 +1223,13 @@ bool UNPCAutonomyComponent::ValidatePlanArbitrationResponse(
 	const FString& Content,
 	TMap<int32, TPair<ENPCPlanOutcome, FString>>& OutDecisions,
 	FString& OutSummary,
+	FString& OutCustomerUrgency,
 	TArray<FString>& OutErrors) const
 {
 	using namespace PlanPoolArbitration;
 	OutDecisions.Reset();
 	OutSummary.Reset();
+	OutCustomerUrgency.Reset();
 	OutErrors.Reset();
 
 	TSharedPtr<FJsonObject> Root;
@@ -1139,6 +1246,20 @@ bool UNPCAutonomyComponent::ValidatePlanArbitrationResponse(
 		return false;
 	}
 	Root->TryGetStringField(TEXT("summary"), OutSummary);
+	FString Urgency;
+	// UE JSON can coerce numbers to strings: require the wire type before reading the enum.
+	const TSharedPtr<FJsonValue> UrgencyValue = Root->TryGetField(TEXT("customer_urgency"));
+	if (!UrgencyValue.IsValid() || UrgencyValue->Type != EJson::String
+		|| !Root->TryGetStringField(TEXT("customer_urgency"), Urgency))
+	{
+		OutErrors.Add(TEXT("customer_urgency_missing_or_not_string"));
+	}
+	else if (Urgency != TEXT("urgent") && Urgency != TEXT("normal") && Urgency != TEXT("relaxed"))
+	{
+		OutErrors.Add(TEXT("customer_urgency_invalid_enum"));
+	}
+	else { OutCustomerUrgency = Urgency; }
+
 
 	int32 ResumeCount = 0;
 	for (const TSharedPtr<FJsonValue>& Value : *Decisions)
@@ -1490,6 +1611,7 @@ void UNPCAutonomyComponent::ProcessPlanArbitrationResponse(
 
 	TMap<int32, TPair<ENPCPlanOutcome, FString>> ModelDecisions;
 	FString Summary;
+	FString CustomerUrgency;
 	TArray<FString> Errors;
 	FString FallbackReason;
 	FString StaleReason;
@@ -1502,7 +1624,7 @@ void UNPCAutonomyComponent::ProcessPlanArbitrationResponse(
 	{
 		FallbackReason = ContentOrError;
 	}
-	else if (!ValidatePlanArbitrationResponse(Request, ContentOrError, ModelDecisions, Summary, Errors))
+	else if (!ValidatePlanArbitrationResponse(Request, ContentOrError, ModelDecisions, Summary, CustomerUrgency, Errors))
 	{
 		FallbackReason = FString::Printf(TEXT("invalid_response:%s"), *FString::Join(Errors, TEXT(";")));
 	}
@@ -1668,6 +1790,7 @@ void UNPCAutonomyComponent::ProcessPlanArbitrationResponse(
 		Result.CompletionTokens = CompletionTokens;
 		Result.LatencyMs = LatencyMs;
 		Result.Summary = Summary;
+		Result.CustomerUrgency = CustomerUrgency;
 		Result.bExecuteRequested = Request.bExecute;
 		Result.bExecutionApplied = ExecutionResult.bApplied;
 		Result.bExecutionCancelled = ExecutionResult.bCancelled;
@@ -1698,7 +1821,7 @@ void UNPCAutonomyComponent::ProcessPlanArbitrationResponse(
 		Request.bExecute
 			? *FString::Printf(TEXT("%s:%s"), ExecutionResult.bApplied ? TEXT("applied") : TEXT("cancelled"), *ExecutionResult.Reason)
 			: TEXT("not_requested"));
-	PlanPoolArbitration::Log(ResultLine);
+	PlanPoolArbitration::Log(ResultLine + FString::Printf(TEXT(" customer_urgency=%s"), *CustomerUrgency));
 	if (GEngine)
 	{
 		GEngine->AddOnScreenDebugMessage(
@@ -1739,6 +1862,7 @@ void UNPCAutonomyComponent::ProcessPlanArbitrationResponse(
 	Payload->SetStringField(TEXT("fallback_reason"), FallbackReason);
 	Payload->SetStringField(TEXT("model_raw"), ContentOrError);
 	Payload->SetStringField(TEXT("summary"), Summary);
+	Payload->SetStringField(TEXT("customer_urgency"), CustomerUrgency);
 	Payload->SetNumberField(TEXT("latency_ms"), LatencyMs);
 	Payload->SetNumberField(TEXT("prompt_tokens"), PromptTokens);
 	Payload->SetNumberField(TEXT("completion_tokens"), CompletionTokens);
@@ -1801,6 +1925,11 @@ bool UNPCAutonomyComponent::StartPlanPoolArbitrationAuto(TArray<FString>& OutLin
 	Step(0, CW); Step(8, CW); Step(1, CW); Step(2, CW, TEXT(""), false); Step(2, CW, TEXT(""), true);
 	Step(3, CW, TEXT("ready_replan"), false, true);
 	Step(3, CW, TEXT("valid"), false, false);
+	Step(3, CW, TEXT("urgency_urgent"), false, false);
+	Step(3, CW, TEXT("urgency_relaxed"), true, false);
+	Step(3, CW, TEXT("missing_urgency"), false, true);
+	Step(3, CW, TEXT("invalid_urgency"), true, true);
+	Step(3, CW, TEXT("number_urgency"), false, true);
 	Step(3, CW, TEXT("multi_resume"), false, true);
 	Step(3, CW, TEXT("unknown_plan"), false, true);
 	Step(3, CW, TEXT("missing_candidate"), false, true);
@@ -2222,6 +2351,7 @@ namespace PlanPoolArbitrationBatch
 {
 	const TCHAR* ResearchSetId = TEXT("conflict_pairs");
 	const TCHAR* ExplicitPairSetId = TEXT("defer_cancel");
+	const TCHAR* UrgencySetId = TEXT("urgency_v1");
 	constexpr int32 MaxReplicates = 50;
 	constexpr int32 MaxModelRequests = 400;
 	constexpr double LoadIdleTimeoutSeconds = 120.0;
@@ -2342,16 +2472,17 @@ bool UNPCAutonomyComponent::StartPlanPoolArbitrationBatch(
 	FString SetVersion;
 	const FString RequestedTarget = Target.TrimStartAndEnd();
 	FString SetId;
-	if (RequestedTarget.Equals(TEXT("all"), ESearchCase::IgnoreCase) || RequestedTarget.Equals(ExplicitPairSetId, ESearchCase::IgnoreCase))
+	if (RequestedTarget.Equals(TEXT("all"), ESearchCase::IgnoreCase) || RequestedTarget.Equals(ExplicitPairSetId, ESearchCase::IgnoreCase) || RequestedTarget.Equals(UrgencySetId, ESearchCase::IgnoreCase))
 	{
-		SetId = RequestedTarget.Equals(TEXT("all"), ESearchCase::IgnoreCase) ? ResearchSetId : ExplicitPairSetId;
+		SetId = RequestedTarget.Equals(TEXT("all"), ESearchCase::IgnoreCase) ? ResearchSetId
+			: RequestedTarget.Equals(UrgencySetId, ESearchCase::IgnoreCase) ? UrgencySetId : ExplicitPairSetId;
 		GetPlanPoolScenarioSet(SetId, Scenarios, SetVersion);
 	}
 	else
 	{
 		FString Utterance;
 		if (!GetPlanPoolScenarioInfo(RequestedTarget, SetId, SetVersion, Utterance)
-			|| (SetId != ResearchSetId && SetId != ExplicitPairSetId))
+			|| (SetId != ResearchSetId && SetId != ExplicitPairSetId && SetId != UrgencySetId))
 		{
 			OutLines.Add(FString::Printf(
 				TEXT("rejected: '%s' is not a batch research scenario (regression scenarios are excluded)"),
@@ -2517,6 +2648,7 @@ void UNPCAutonomyComponent::RecordPlanArbitrationBatchModelRow(const FNPCPlanArb
 	Row.Plans.Sort([](const FNPCPlanArbitrationPlanOutcome& A, const FNPCPlanArbitrationPlanOutcome& B) { return A.PlanID < B.PlanID; });
 	Row.Raw = Result.RawContent;
 	Row.Summary = Result.Summary;
+	Row.CustomerUrgency = Result.CustomerUrgency;
 
 	FString VariantKey;
 	FString CrossKey;
@@ -2524,17 +2656,20 @@ void UNPCAutonomyComponent::RecordPlanArbitrationBatchModelRow(const FNPCPlanArb
 	Row.bInputMatchOrder = Row.CandidateOrder == ExpectedCandidateOrder(Step.Replicate);
 	Row.VariantInputHash = FCrc::StrCrc32(*VariantKey);
 	Row.CrossInputHash = FCrc::StrCrc32(*CrossKey);
-	const FString VariantRefName = FString::Printf(TEXT("variant|%s"), *Row.Mode);
+	const FString Factor = PlanArbitrationBatchSetId == UrgencySetId
+		? (Row.Scenario.EndsWith(TEXT("_short")) ? TEXT("short") : TEXT("long")) : TEXT("shared");
+	const FString VariantRefName = FString::Printf(TEXT("variant|%s|%s"), *Row.Mode, *Factor);
+	const FString CrossRefName = TEXT("cross|") + Factor;
 	if (Row.bInputMatchOrder && !PlanArbitrationBatchReferenceKeys.Contains(VariantRefName) && !VariantKey.IsEmpty())
 	{
 		PlanArbitrationBatchReferenceKeys.Add(VariantRefName, VariantKey);
 	}
-	if (Row.bInputMatchOrder && !PlanArbitrationBatchReferenceKeys.Contains(TEXT("cross")) && !CrossKey.IsEmpty())
+	if (Row.bInputMatchOrder && !PlanArbitrationBatchReferenceKeys.Contains(CrossRefName) && !CrossKey.IsEmpty())
 	{
-		PlanArbitrationBatchReferenceKeys.Add(TEXT("cross"), CrossKey);
+		PlanArbitrationBatchReferenceKeys.Add(CrossRefName, CrossKey);
 	}
 	const FString* VariantRef = PlanArbitrationBatchReferenceKeys.Find(VariantRefName);
-	const FString* CrossRef = PlanArbitrationBatchReferenceKeys.Find(TEXT("cross"));
+	const FString* CrossRef = PlanArbitrationBatchReferenceKeys.Find(CrossRefName);
 	Row.bInputMatchVariants = !VariantKey.IsEmpty() && VariantRef && *VariantRef == VariantKey;
 	Row.bInputMatchModes = !CrossKey.IsEmpty() && CrossRef && *CrossRef == CrossKey;
 	PlanArbitrationBatchRows.Add(Row);
@@ -2598,7 +2733,7 @@ void UNPCAutonomyComponent::TickPlanArbitrationBatch()
 			AbortPlanPoolArbitrationBatch(*FString::Printf(TEXT("load_failed:%s:%s"), *Step.Scenario, Lines.IsEmpty() ? TEXT("-") : *Lines[0]));
 			return;
 		}
-		if (PlanArbitrationBatchIndex == 0 && PlanArbitrationBatchSetId == ExplicitPairSetId)
+		if (PlanArbitrationBatchIndex == 0 && (PlanArbitrationBatchSetId == ExplicitPairSetId || PlanArbitrationBatchSetId == UrgencySetId))
 		{
 			CapturePlanArbitrationContextBasis(PlanArbitrationBatchBasis);
 		}
@@ -2651,14 +2786,24 @@ void UNPCAutonomyComponent::TickPlanArbitrationBatch()
 	{
 		if (PlanArbitrationBatchPhase == 0)
 		{
-			if (PlanArbitrationBatchSetId == ExplicitPairSetId)
+			if (PlanArbitrationBatchSetId == ExplicitPairSetId || PlanArbitrationBatchSetId == UrgencySetId)
 			{
 				ApplyPlanPoolContinuityProfile();
 			}
 			const int32 SerialBefore = PlanArbitrationResultSerial;
-			const FString InjectKind = bPlanArbitrationBatchOffline
+			FString InjectKind = bPlanArbitrationBatchOffline
 				? FString(Step.bInjectOfflineFallback ? TEXT("multi_resume") : TEXT("valid"))
 				: FString();
+			if (bPlanArbitrationBatchOffline && PlanArbitrationBatchSetId == UrgencySetId)
+			{
+				// Engineering responses only: odd repetitions exercise all legal enums; even ones exercise
+				// missing/invalid/wrong-type urgency through the real whole-answer fallback.
+				const bool bUrgent = Step.Scenario.Contains(TEXT("_urgent_"));
+				const bool bRelaxed = Step.Scenario.Contains(TEXT("_relaxed_"));
+				InjectKind = Step.Replicate % 2
+					? (bUrgent ? TEXT("urgency_urgent") : bRelaxed ? TEXT("urgency_relaxed") : TEXT("valid"))
+					: (bUrgent ? TEXT("missing_urgency") : bRelaxed ? TEXT("number_urgency") : TEXT("invalid_urgency"));
+			}
 			const bool bStarted = StartPlanPoolArbitrationDryRun(Step.bHybrid, InjectKind, Lines);
 			if (PlanArbitrationResultSerial != SerialBefore)
 			{
@@ -2795,7 +2940,7 @@ bool UNPCAutonomyComponent::WritePlanArbitrationBatchFiles(const FString& Status
 	{
 		Detail += FString::Printf(TEXT(",p%d_id,p%d_goal,p%d_gate,p%d_score,p%d_local,p%d_model_raw,p%d_final,p%d_source"), Slot, Slot, Slot, Slot, Slot, Slot, Slot, Slot);
 	}
-	Detail += TEXT(",summary,raw\n");
+	Detail += TEXT(",customer_urgency,summary,raw\n");
 	for (const FNPCPlanArbitrationBatchRow& Row : PlanArbitrationBatchRows)
 	{
 		TArray<FString> Cells = {
@@ -2819,6 +2964,7 @@ bool UNPCAutonomyComponent::WritePlanArbitrationBatchFiles(const FString& Status
 				Cells.Append({ FString(), FString(), FString(), FString(), FString(), FString(), FString(), FString() });
 			}
 		}
+		Cells.Add(Row.CustomerUrgency);
 		Cells.Add(Row.Summary);
 		Cells.Add(Row.Raw);
 		TArray<FString> Escaped;

@@ -1,4 +1,5 @@
 #include "EmotionClient.h"
+#include "CafeMenuAsync.h"
 
 #include "Async/Async.h"
 #include "HAL/PlatformFileManager.h"
@@ -86,6 +87,8 @@ void UEmotionClient::AnalyzeAudioFileWithId(const FString& FilePath, int32 Reque
         &UEmotionClient::OnEmotionResponseReceivedWithId,
         RequestId
     );
+
+    CafeMenuAsync::GuardRequest(Request, CafeMenuAsync::FindWorld(this));
 
     Request->ProcessRequest();
 

@@ -452,6 +452,7 @@ void UNPCAutonomyComponent::BeginPlay()
 
 void UNPCAutonomyComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	AbortStepSwitchExperiment(TEXT("end_play"));
 	// The plant decay console variable is process-wide; never leave it frozen after PIE ends.
 	if (bPlanPoolExperimentChangedDecayScale)
 	{
@@ -2283,7 +2284,8 @@ double UNPCAutonomyComponent::GetPlanPoolScoringWorldTime() const
 float UNPCAutonomyComponent::ComputePlanConcern(
 	const FNPCAutonomyPlan& Plan,
 	double SuspendedAtTime,
-	FString* OutBreakdown) const
+	FString* OutBreakdown,
+	const float* ExperimentalFinishBonus) const
 {
 	if (Plan.Status == ENPCAutonomyPlanStatus::None || !Plan.Steps.IsValidIndex(Plan.CurrentStepIndex))
 	{
@@ -2311,16 +2313,19 @@ float UNPCAutonomyComponent::ComputePlanConcern(
 	const double Age = SuspendedAtTime >= 0.0 ? FMath::Max(Now - SuspendedAtTime, 0.0) : 0.0;
 	const float Decay = FMath::Pow(0.5f, static_cast<float>(Age) / FMath::Max(PlanConcernHalfLifeSeconds, 1.0f));
 	const float Progress = FMath::Clamp(Plan.InterruptedStepProgress, 0.0f, 1.0f);
-	const float ProgressBonus = Progress * FMath::Max(PlanProgressBonus, 0.0f);
+	// Only the isolated step-switch harness supplies an override. Normal concern scoring is unchanged.
+	const float ProgressBonus = ExperimentalFinishBonus ? *ExperimentalFinishBonus
+		: Progress * FMath::Max(PlanProgressBonus, 0.0f);
 	const float Score = FMath::Clamp((Base + TaskBonus + ProgressBonus) * Decay, 0.0f, 100.0f);
 	if (OutBreakdown)
 	{
 		*OutBreakdown = FString::Printf(
-			TEXT("commitment=%s base=%.1f task=%.1f progress=%.3f progress_bonus=%.1f decay=%.3f age=%.0fs"),
+			TEXT("commitment=%s base=%.1f task=%.1f progress=%.3f %s=%.1f decay=%.3f age=%.0fs"),
 			*Plan.Commitment,
 			Base,
 			TaskBonus,
 			Progress,
+			ExperimentalFinishBonus ? TEXT("finish_bonus") : TEXT("progress_bonus"),
 			ProgressBonus,
 			Decay,
 			Age);
@@ -6437,6 +6442,13 @@ void UNPCAutonomyComponent::AdvanceOrFinishPlan()
 	}
 
 	++ActivePlan.CurrentStepIndex;
+	if (StepSwitchPhase == 3 && ActivePlanID == StepSwitchOldID && ActivePlan.CurrentStepIndex == StepSwitchOldIndex + 1)
+	{
+		ActivePlan.InterruptedStepProgress = 0.0f;
+		ActivePlan.InterruptedWaterStartMoisture = -1.0f;
+		SwitchExperimentToCustomer(true);
+		return;
+	}
 	ActivePlan.InterruptedStepProgress = 0.0f;
 	ActivePlan.InterruptedWaterStartMoisture = -1.0f;
 	if (ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))

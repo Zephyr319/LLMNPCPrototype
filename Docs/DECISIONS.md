@@ -74,3 +74,26 @@ resolver, scenario injector and validation helpers are implemented and PIE-teste
 and rule-validated (39/39). Experiment-only execute v1 is built and passed its PIE regression (12/12);
 replan execution and integration into normal play are not implemented, so normal play still uses the temporary local
 resolver.
+
+
+## D-010: Experimental Current-Step Finish Convenience (2026-11-16)
+
+For the isolated paused-action experiment, replace progress credit with a signed remaining-time term
+`G(t)=40*(3-t)/(3+t)`. Use the live paused queue work time; never interpret an unknown duration or a
+not-started customer task as zero remaining work. Keep commitment, remaining-task bonus and decay.
+Capture scores once at pause so model/simulated latency does not change that decision's evidence.
+This score is advisory and its three-second zero point is not a hard interruption gate. Local experimental
+selection compares old versus customer scores; ties give the customer priority. Finishing means completing
+only the current activity step, then suspending remaining old steps. Record cleanup/return overhead
+separately; unknown estimates stay unknown. Normal gameplay and prior v3/v4 experiment scoring remain
+unchanged. Real LLM integration and score visibility for the next llm/hybrid comparison are deferred.
+
+## D-011: Step-Switch Model Arbitration Uses an Evidence-Pack Boundary (2026-11-16)
+
+For the paused-step experiment, llm and hybrid receive the same versioned shared context
+(`step_switch_context_v1`, prompt `step_switch_prompt_v1`): paused-not-finished current step, plan goal and
+steps, customer goal and fixed utterance, both options' real effects, local gates; no scores and no exact seconds.
+hybrid additionally receives only `local_evidence` (scores, parts, local suggestion, uncertainty note). Results
+compare evidence packs, not the score alone. Output is one step-level choice with strict enum/type validation.
+Same-context failures fall back to the local suggestion frozen at the pause; stale replies never execute.
+Status: implemented in code; build, offline injection and PIE not yet run.

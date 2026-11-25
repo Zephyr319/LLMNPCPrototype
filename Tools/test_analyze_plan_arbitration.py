@@ -9,6 +9,26 @@ def event(seq, kind, **payload):
 
 
 class ExecuteTraceTest(unittest.TestCase):
+    def test_exports_model_urgency_without_inventing_it_for_fallback_or_v3(self):
+        cases = [
+            ({"customer_urgency": "urgent"}, "urgent"),
+            ({"customer_urgency": "normal"}, "normal"),
+            ({"customer_urgency": "relaxed"}, "relaxed"),
+            ({"fallback": True, "customer_urgency": "",
+              "fallback_reason": "invalid_response:customer_urgency_invalid_enum",
+              "model_raw": '{"customer_urgency":"critical"}'}, ""),
+            ({"prompt_version": "arb_prompt_v3"}, ""),
+        ]
+        for values, expected in cases:
+            with self.subTest(values=values):
+                row, = list(analyze([
+                    event(1, "plan_pool_experiment_loaded"),
+                    event(2, "plan_pool_arbitration_resolved", execution="execute", mode="llm", **values),
+                ], "fixture.jsonl"))
+                self.assertEqual(row["customer_urgency"], expected)
+                if "model_raw" in values:
+                    self.assertEqual(row["raw_reply"], values["model_raw"])
+
     def test_keeps_formal_replicate_separate_from_actual_order(self):
         row, = list(analyze([
             event(1, "plan_pool_experiment_loaded", formal_replicate=2, candidate_order=[9001, 9002]),

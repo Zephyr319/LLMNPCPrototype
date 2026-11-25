@@ -168,6 +168,58 @@ struct FNPCPlanArbitrationRequest
 	FString ContextJson;
 };
 
+// One arbitrated step-switch run (experiment only; NPCAutonomyStepSwitchExperiment.cpp). Bookkeeping and logging only:
+// the plan, queue and pool remain the single execution state. At most one decision request per run.
+struct FNPCStepSwitchArbitration
+{
+	// local | llm | hybrid. Empty = legacy forced / local_score command.
+	FString Mode;
+	FString RunId;
+	int32 RunSerial = 0;
+	FString UtteranceId;
+	FString Utterance;
+	// Offline synthetic reply kind; empty = real request (llm / hybrid) or none (local).
+	FString InjectKind;
+	float InjectDelay = 0.0f;
+	// 3 = step_switch_prompt_v3 + context_v3 (default); 2 / 1 = frozen v2 / v1 pairs for reproduction.
+	int32 PromptVersion = 3;
+	float DecisionTimeout = 0.0f;
+	// llm_api | injected:<kind> | local
+	FString Source;
+	// model_trial | engineering_injection | local_reference
+	FString DataClass;
+	FString Model;
+	// Local suggestion frozen at the pause; the only allowed fallback.
+	FString LocalSuggestion;
+	FString SharedContextJson;
+	FString ContextJson;
+	uint32 SharedContextCrc = 0;
+	int32 RequestId = 0;
+	bool bRequested = false;
+	bool bAwaiting = false;
+	bool bDecisionReady = false;
+	double SentWorldTime = -1.0;
+	double SentPlatformSeconds = 0.0;
+	double DecidedWorldTime = -1.0;
+	double ScenarioLoadedWorldTime = -1.0;
+	double LatencySeconds = -1.0;
+	FString RawReply;
+	FString ReportedUrgency;
+	FString RawDecision;
+	// Internal decision the valid model label maps to (v1 labels map to themselves).
+	FString ModelDecisionInternal;
+	FString ModelReason;
+	bool bModelValid = false;
+	FString FinalDecision;
+	// model | fallback | local
+	FString DecisionSource;
+	FString FallbackReason;
+	int32 PromptTokens = 0;
+	int32 CompletionTokens = 0;
+	float RemainingAtReply = -1.0f;
+	float MoistureAtReply = -1.0f;
+};
+
 // One validated final outcome. This is built only after transport / JSON / gate validation and is then either
 // logged (dry-run) or passed as a complete set to the experiment-only execute preflight.
 struct FNPCPlanArbitrationFinalDecision
@@ -236,6 +288,7 @@ struct FNPCPlanArbitrationResult
 	int32 PromptTokens = 0;
 	int32 CompletionTokens = 0;
 	double LatencyMs = 0.0;
+	FString CustomerUrgency; // Valid model enum only; never a local/fallback inference.
 	FString Summary;
 	bool bExecuteRequested = false;
 	bool bExecutionApplied = false;
@@ -307,6 +360,7 @@ struct FNPCPlanArbitrationBatchRow
 	uint32 CrossInputHash = 0;
 	TArray<FNPCPlanArbitrationPlanOutcome> Plans;
 	FString Raw;
+	FString CustomerUrgency; // Valid model enum only; never a local/fallback inference.
 	FString Summary;
 };
 
@@ -1236,7 +1290,8 @@ private:
 	float ComputePlanConcern(
 		const FNPCAutonomyPlan& Plan,
 		double SuspendedAtWorldTime,
-		FString* OutBreakdown) const;
+		FString* OutBreakdown,
+		const float* ExperimentalFinishBonus = nullptr) const;
 	void CaptureInterruptedStepProgress(FNPCAutonomyPlan& Plan) const;
 	float ComputeSuspendedPlanConcern(const FNPCSuspendedPlan& SuspendedPlan, FString* OutBreakdown) const;
 	FString GetPlanPlantID(const FNPCAutonomyPlan& Plan, const FString& PlanUnfinishedWaterPlantID) const;
@@ -1335,6 +1390,50 @@ private:
 	int32 PlanArbitrationInjectedCounter = 0;
 	static constexpr double PlanArbitrationExpirySeconds = 45.0;
 	FString BuildPlanPoolFingerprint() const;
+	// Estimates current-step work plus straight-line return travel; negative means unknown.
+	// Isolated step-switch experiment. State belongs to this component; the queue owns playback.
+	int32 StepSwitchPhase = 0;
+	int32 StepSwitchOldID = 0;
+	int32 StepSwitchOldIndex = 0;
+	int32 StepSwitchCustomerID = 0;
+	float StepSwitchThreshold = 0.0f, StepSwitchDelay = 0.0f, StepSwitchPausedRemaining = 0.0f;
+	float StepSwitchPausedMoisture = -1.0f;
+	double StepSwitchStarted = 0.0, StepSwitchPausedAt = 0.0;
+	FString StepSwitchPolicy, StepSwitchDecision;
+	bool bStepSwitchScoreCaptured = false;
+	float StepSwitchFinishBonus = 0.0f, StepSwitchOldScore = 0.0f, StepSwitchCustomerScore = 0.0f;
+	float StepSwitchReturnEstimate = -1.0f;
+	double StepSwitchResumedAt = -1.0, StepSwitchHandoverAt = -1.0;
+	FString StepSwitchOldBreakdown, StepSwitchCustomerBreakdown;
+	bool CaptureStepSwitchScore();
+	FTimerHandle StepSwitchTimer;
+	void TickStepSwitchExperiment();
+	void SwitchExperimentToCustomer(bool bStepCompleted);
+	void LogStepSwitch(const FString& Event, const FString& Detail, const TSharedPtr<FJsonObject>& Extra = nullptr);
+	// Arbitrated runs (local / llm / hybrid). Context and evidence are captured once at the pause.
+	FNPCStepSwitchArbitration StepSwitchArb;
+	int32 StepSwitchRunCounter = 0;
+	int32 StepSwitchInjectedCounter = 0;
+	bool StartStepSwitchCore(const FString& Policy, float Remaining, float Delay, const FString& Kind, bool bLast, TArray<FString>& Out);
+	bool IsStepSwitchArbitrated() const { return !StepSwitchArb.Mode.IsEmpty(); }
+	void BeginStepSwitchArbitration();
+	void BuildStepSwitchContext();
+	void ScheduleStepSwitchInjection();
+	void HandleStepSwitchReply(int32 RequestId, bool bSuccess, const FString& ContentOrError, int32 PromptTokens,
+		int32 CompletionTokens, int32 RunSerial);
+	bool CheckStepSwitchReplyContext(FString& OutReason) const;
+	void FinalizeStepSwitchDecision(const FString& Decision, const TCHAR* DecisionSource, const FString& FallbackReason);
+	void ExecuteStepSwitchDecision(double Now);
+public:
+	bool StartStepSwitchExperiment(const FString& Policy, float Remaining, float Delay, const FString& Kind, bool bLast, TArray<FString>& Out);
+	// Mode local|llm|hybrid. Utterance is fixed scenario data. InjectKind empty = real request for llm/hybrid.
+	bool StartStepSwitchArbitration(const FString& Mode, float Remaining, const FString& Kind, bool bLast,
+		const FString& UtteranceArg, const FString& InjectKind, float InjectDelay, int32 PromptVersion, TArray<FString>& Out);
+	void AbortStepSwitchExperiment(const FString& Reason);
+	bool IsStepSwitchFixtureLoaded() const { return PlanPoolExperimentScenarioId == TEXT("step_switch_work"); }
+private:
+	float EstimatePlanArbitrationRemainingTime(const FNPCSuspendedPlan& Record, float& OutWork, float& OutWalk) const;
+	TOptional<TArray<FNPCAutonomyActivityDefinition>> PlanPoolUrgencySavedActivities;
 	void BuildPlanArbitrationContext(FNPCPlanArbitrationRequest& InOutRequest);
 	void HandlePlanArbitrationHttpResult(int32 RequestId, bool bSuccess, const FString& ContentOrError, int32 PromptTokens, int32 CompletionTokens);
 	void ProcessPlanArbitrationResponse(
@@ -1348,6 +1447,7 @@ private:
 		const FString& Content,
 		TMap<int32, TPair<ENPCPlanOutcome, FString>>& OutDecisions,
 		FString& OutSummary,
+		FString& OutCustomerUrgency,
 		TArray<FString>& OutErrors) const;
 	bool CheckPlanArbitrationStale(const FNPCPlanArbitrationRequest& Request, FString& OutReason) const;
 	bool ApplyPlanArbitrationOutcomes(

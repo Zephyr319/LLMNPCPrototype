@@ -511,4 +511,16 @@ private:
 	mutable bool bLastLoggedUsingCarryMoveSpeed = false;
 
 	mutable float LastLoggedMoveSpeedChoice = -1.0f;
+
+	// Movement diagnostics (NPC.MoveDiag 1). The NPC root is a plain SceneComponent, so the swept
+	// SetActorLocation never collides; obstacle avoidance depends entirely on the navigation path.
+	void LogNavigationDataSummary() const;
+	void LogMoveDiagStart(const TCHAR* Source) const;
+	void SampleMoveDiag(AActor* Owner, float DeltaTime);
+	void LogDirectMoveFallback(const TCHAR* Source) const;
+
+	FVector MoveDiagLastSample = FVector::ZeroVector;
+	float MoveDiagSampleTimer = 0.0f;
+	int32 MoveDiagCrossLogs = 0;
+	bool bMoveDiagHasSample = false;
 };

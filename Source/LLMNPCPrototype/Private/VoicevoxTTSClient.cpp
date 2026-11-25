@@ -1,4 +1,5 @@
 #include "VoicevoxTTSClient.h"
+#include "CafeMenuAsync.h"
 
 #include "Audio.h"
 #include "Components/AudioComponent.h"
@@ -512,6 +513,7 @@ void UVoicevoxTTSClient::StartAudioQuery(const FString& Text, bool bBroadcastSou
         bIsWarmup,
         GenerationId
     );
+    CafeMenuAsync::GuardRequest(Request, GetWorld());
     if (!Request->ProcessRequest())
     {
         UE_LOG(LogTemp, Error, TEXT("[VOICEVOX] audio_query request failed to start"));
@@ -612,6 +614,7 @@ void UVoicevoxTTSClient::StartSynthesis(const FString& AudioQueryJson, bool bBro
         bIsWarmup,
         GenerationId
     );
+    CafeMenuAsync::GuardRequest(Request, GetWorld());
     if (!Request->ProcessRequest())
     {
         UE_LOG(LogTemp, Error, TEXT("[VOICEVOX] synthesis request failed to start"));

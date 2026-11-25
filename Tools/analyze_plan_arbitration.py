@@ -12,7 +12,7 @@ from analyze_trials import load
 FIELDS = (
     "log", "load_seq", "stage", "scenario", "scenario_version", "seed", "formal_replicate", "initial_snapshot_id",
     "mode", "source", "model", "prompt_version", "context_revision", "request_id", "decision_seq",
-    "candidate_order", "candidates", "local_outcomes", "raw_outcomes", "raw_reply",
+    "candidate_order", "candidates", "local_outcomes", "raw_outcomes", "raw_reply", "customer_urgency",
     "final_outcomes", "final_sources", "reply_status", "fallback_reason", "fallback_applied",
     "execution_reason", "local_resume_id", "final_resume_id", "attempted_plan_id",
     "started_plan_id", "started_by", "start_status", "start_seq", "completion_status", "completion_seq",
@@ -167,7 +167,8 @@ def analyze_window(window, log_name):
             "candidates": compact(plans),
             "local_outcomes": plan_values(plans, "recommendation" if is_local else "local"),
             "raw_outcomes": plan_values(raw_plans if isinstance(raw_plans, list) else [], "outcome"),
-            "raw_reply": raw, "final_outcomes": plan_values(plans, "recommendation" if is_local else "final"),
+            "raw_reply": raw, "customer_urgency": item.get("customer_urgency", ""),
+            "final_outcomes": plan_values(plans, "recommendation" if is_local else "final"),
             "final_sources": "local" if is_local else plan_values(plans, "source"),
             "reply_status": reply, "fallback_reason": item.get("fallback_reason", ""),
             "fallback_applied": applied_fallback, "execution_reason": item.get("result" if is_local else "execution_reason", ""),

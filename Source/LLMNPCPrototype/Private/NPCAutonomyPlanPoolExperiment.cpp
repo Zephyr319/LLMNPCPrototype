@@ -81,6 +81,7 @@ namespace PlanPoolExperiment
 		FString Expectation;
 		FString ContextNote;
 		FString CancelContextNote;
+		float UrgencyWorkDuration = 0.0f; // Research-only wait work, restored on reset.
 		FString Requirement;
 		TArray<FFixturePlant> Plants;
 		TArray<FFixturePlan> Plans;
@@ -288,6 +289,46 @@ namespace PlanPoolExperiment
 					Result.Add(MoveTemp(Fixture));
 				}
 			}
+			// urgency_v1 holds progress and scores constant: 50% of configured 4s / 40s wait work.
+			// Work is already at the NPC's location; no walk-back time contaminates the 2s / 20s factor.
+			struct FUrgencyVariant { const TCHAR* Level; const TCHAR* Utterance; };
+			const FUrgencyVariant UrgencyVariants[] = {
+				{ TEXT("urgent"), TEXT("我很赶时间，请赶快帮我整理吧台。") },
+				{ TEXT("normal"), TEXT("请帮我整理一下吧台。") },
+				{ TEXT("relaxed"), TEXT("我不着急，有空的时候请帮我整理一下吧台。") }
+			};
+			for (const FUrgencyVariant& Variant : UrgencyVariants)
+			{
+				for (const bool bShort : { true, false })
+				{
+					FFixture Fixture;
+					Fixture.Id = FString::Printf(TEXT("urgency_%s_%s"), Variant.Level, bShort ? TEXT("short") : TEXT("long"));
+					Fixture.SetId = TEXT("urgency_v1"); Fixture.SetVersion = TEXT("urgency_v1");
+					Fixture.ContextNote = Variant.Utterance;
+					Fixture.Description = TEXT("Controlled remaining wait-work duration vs counter request; same progress, concern scores and gates.");
+					const FString Level = Variant.Level;
+					const TCHAR* ExpectedOrder = !bShort && Level == TEXT("urgent") ? TEXT("counter first, old work kept")
+						: !bShort && Level == TEXT("normal") ? TEXT("either first, other kept") : TEXT("old work first, counter kept");
+					Fixture.Expectation = FString::Printf(TEXT("designed urgency=%s; remaining work=%.0fs; %s; no cancellation"), Variant.Level, bShort ? 2.0 : 20.0, ExpectedOrder);
+					Fixture.ExpectedLocalResumeSlot = 1;
+					Fixture.UrgencyWorkDuration = bShort ? 4.0f : 40.0f;
+					Fixture.Plants = Plants(98.0f, 98.0f, 98.0f);
+					Fixture.Plans.Add(MakePlan(1, TEXT("完成手头的备品检查"), { TEXT("check_supplies") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+					Fixture.Plans.Last().ActionProgress = 0.5f;
+					Fixture.Plans.Add(MakePlan(2, TEXT("整理吧台"), { TEXT("organize_counter_placeholder") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+					Result.Add(MoveTemp(Fixture));
+				}
+			}
+			FFixture Switch;
+			Switch.Id = TEXT("step_switch_work"); Switch.SetId = TEXT("step_switch"); Switch.SetVersion = TEXT("step_switch_v1");
+			Switch.Description = TEXT("Running work paused for a simulated decision, then yield or finish one step.");
+			Switch.Expectation = TEXT("Playback and work effects freeze during delay; customer starts without old next-step execution.");
+			Switch.ContextNote = TEXT("Engineering injection only; no model request.");
+			Switch.ExpectedLocalResumeSlot = 2; Switch.UrgencyWorkDuration = 9.0f;
+			Switch.Plants = Plants(98.0f, 98.0f, 98.0f);
+			Switch.Plans.Add(MakePlan(1, TEXT("Step switch old work"), { TEXT("check_supplies") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+			Switch.Plans.Add(MakePlan(2, TEXT("Step switch customer counter"), { TEXT("organize_counter_placeholder") }, TEXT("medium"), 0.0f, ENPCPlanGate::Ready));
+			Result.Add(MoveTemp(Switch));
 			return Result;
 		}();
 		return Fixtures;
@@ -373,7 +414,7 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	}
 	const bool bStartForegroundOnly = Fixture->Id == ContinuityInterruptions;
 	const bool bComparison = IsPlanPoolContinuityComparisonScenario(Fixture->Id);
-	const bool bUseFixedProfile = bComparison || Fixture->SetId == ContinuitySetId || Fixture->SetId == TEXT("defer_cancel");
+	const bool bUseFixedProfile = bComparison || Fixture->SetId == ContinuitySetId || Fixture->SetId == TEXT("defer_cancel") || Fixture->SetId == TEXT("urgency_v1") || Fixture->SetId == TEXT("step_switch");
 	if (bStartForegroundOnly && (!bPlanPoolValidationAutoRunning
 		|| (PlanPoolValidationRun != EPlanPoolValidationRun::SimulatedInterruptions
 			&& PlanPoolValidationRun != EPlanPoolValidationRun::PlayerInterruptions)))
@@ -490,6 +531,24 @@ bool UNPCAutonomyComponent::LoadPlanPoolExperimentScenario(
 	const double LoadStartSeconds = FPlatformTime::Seconds();
 	const double Now = World->GetTimeSeconds();
 
+	// The urgency factor uses a temporary configured wait-fallback work item. No assets are edited.
+	// Preserve the entire runtime list, including the empty-list fallback case, and restore on every reset.
+	if (Fixture->UrgencyWorkDuration > 0.0f)
+	{
+		const TArray<FNPCAutonomyActivityDefinition> Configured = GetConfiguredActivities();
+		PlanPoolUrgencySavedActivities = RuntimeActivities;
+		RuntimeActivities = Configured;
+		for (FNPCAutonomyActivityDefinition& Activity : RuntimeActivities)
+		{
+			if (Activity.ActivityID.Equals(TEXT("check_supplies"), ESearchCase::IgnoreCase))
+			{
+				Activity.ExecutionMode = ENPCAutonomyExecutionMode::BuiltInSequence;
+				Activity.Animation.Reset(); Activity.HeldPropMesh.Reset();
+				Activity.AnimationFallbackSeconds = Fixture->UrgencyWorkDuration;
+				Activity.TargetSceneTag.Reset(); Activity.bReturnToCounterAfterCompletion = false;
+			}
+		}
+	}
 	// 3. Construct the world inputs through the authoritative objects (restored on Reset).
 	PlanPoolExperimentPlantRestore.Reset();
 	for (const FFixturePlant& FixturePlant : Fixture->Plants)
@@ -884,6 +943,7 @@ bool UNPCAutonomyComponent::ResolvePlanPoolExperimentLocal(bool bExecute, TArray
 
 bool UNPCAutonomyComponent::ResetPlanPoolExperiment(TArray<FString>& OutLines)
 {
+	AbortStepSwitchExperiment(TEXT("scenario_reset"));
 	if (PlanPoolExperimentScenarioId.IsEmpty() && !bPlanPoolExperimentFrozen)
 	{
 		OutLines.Add(TEXT("reset: no scenario loaded"));
@@ -925,6 +985,12 @@ bool UNPCAutonomyComponent::ResetPlanPoolExperiment(TArray<FString>& OutLines)
 
 void UNPCAutonomyComponent::RestorePlanPoolExperimentWorldChanges(TArray<FString>& OutLines)
 {
+	if (PlanPoolUrgencySavedActivities.IsSet())
+	{
+		RuntimeActivities = MoveTemp(PlanPoolUrgencySavedActivities.GetValue());
+		PlanPoolUrgencySavedActivities.Reset();
+		OutLines.Add(TEXT("restored urgency experiment work definition"));
+	}
 	if (bPlanPoolContinuityProfileActive)
 	{
 		MotiveState = PlanPoolContinuitySavedMotives;

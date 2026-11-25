@@ -3,6 +3,7 @@
 #include "NPCMoveToTableComponent.h"
 
 #include "CafeTargetPointActor.h"
+#include "Components/PrimitiveComponent.h"
 #include "Components/SceneComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/Engine.h"
@@ -15,12 +16,24 @@
 #include "NPCFoodCarryComponent.h"
 #include "NavigationPath.h"
 #include "NavigationSystem.h"
+#include "NavMesh/RecastNavMesh.h"
+#include "Engine/World.h"
+#include "GameFramework/Pawn.h"
+#include "HAL/IConsoleManager.h"
 #include "TableMarkerActor.h"
 #include "UObject/UnrealType.h"
 #include "WaterablePlantActor.h"
 
 namespace
 {
+// 0 = off (default). 1 = log path summary per move request, and sample the actual position every 0.2 s while
+// moving; a Pawn-channel trace between samples reports when the NPC really crossed blocking geometry.
+TAutoConsoleVariable<int32> CVarNPCMoveDiag(
+	TEXT("NPC.MoveDiag"),
+	0,
+	TEXT("NPC movement diagnostics: 0 = off, 1 = path summary per move and sampled obstacle-crossing check."),
+	ECVF_Default);
+
 struct FNPCApproachCandidate
 {
 	FVector Location = FVector::ZeroVector;
@@ -223,6 +236,8 @@ void UNPCMoveToTableComponent::BeginPlay()
 	{
 		FoodCarryComponent = Owner->FindComponentByClass<UNPCFoodCarryComponent>();
 	}
+
+	LogNavigationDataSummary();
 }
 
 void UNPCMoveToTableComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -334,6 +349,10 @@ void UNPCMoveToTableComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 	FHitResult SweepHit;
 	LogTickMoveState(OldLocation, MoveTarget);
 	Owner->SetActorLocation(DesiredLocation, true, &SweepHit);
+	if (CVarNPCMoveDiag.GetValueOnGameThread() > 0)
+	{
+		SampleMoveDiag(Owner, DeltaTime);
+	}
 
 	const FVector NewLocation = Owner->GetActorLocation();
 	const FVector DeltaLocation = NewLocation - OldLocation;
@@ -566,6 +585,7 @@ bool UNPCMoveToTableComponent::MoveNearActor(AActor* TargetActor, float StopDist
 	if (bUseNavigationPath && !BuildNavigationPathToTarget(Owner))
 	{
 		PrintDebugMessage(TEXT("Nav path failed, using direct move"), FColor::Yellow);
+		LogDirectMoveFallback(TEXT("MoveNearActor"));
 	}
 
 	bIsMovingToTable = true;
@@ -574,6 +594,10 @@ bool UNPCMoveToTableComponent::MoveNearActor(AActor* TargetActor, float StopDist
 	bIsRunning = false;
 	RemainingMoveDistance = 0.0f;
 	MoveSpeedDebugTimer = 0.0f;
+	bMoveDiagHasSample = false;
+	MoveDiagSampleTimer = 0.0f;
+	MoveDiagCrossLogs = 0;
+	LogMoveDiagStart(TEXT("MoveNearActor"));
 	return true;
 }
 
@@ -1874,6 +1898,7 @@ bool UNPCMoveToTableComponent::StartMovingToLocation(const FVector& MoveLocation
 		else
 		{
 			PrintDebugMessage(TEXT("Nav path failed, using direct move"), FColor::Yellow);
+			LogDirectMoveFallback(TEXT("StartMovingToLocation"));
 		}
 	}
 
@@ -1883,6 +1908,10 @@ bool UNPCMoveToTableComponent::StartMovingToLocation(const FVector& MoveLocation
 	bIsRunning = false;
 	RemainingMoveDistance = 0.0f;
 	MoveSpeedDebugTimer = 0.0f;
+	bMoveDiagHasSample = false;
+	MoveDiagSampleTimer = 0.0f;
+	MoveDiagCrossLogs = 0;
+	LogMoveDiagStart(TEXT("StartMovingToLocation"));
 	PrintDebugMessage(DebugMessage, FColor::Green);
 	return true;
 }
@@ -3132,6 +3161,157 @@ bool UNPCMoveToTableComponent::DoesTagMatchStringArray(const FString& TargetTag,
 	}
 
 	return false;
+}
+
+void UNPCMoveToTableComponent::LogNavigationDataSummary() const
+{
+	const AActor* Owner = GetOwner();
+	UWorld* World = GetWorld();
+	if (!Owner || !World)
+	{
+		return;
+	}
+
+	const USceneComponent* Root = Owner->GetRootComponent();
+	const UPrimitiveComponent* RootPrimitive = Cast<UPrimitiveComponent>(Root);
+	const FString RootCollision = RootPrimitive
+		? FString::Printf(TEXT("%s/%s"), *RootPrimitive->GetCollisionProfileName().ToString(),
+			RootPrimitive->IsQueryCollisionEnabled() ? TEXT("query") : TEXT("no-query"))
+		: FString(TEXT("none (non-primitive root: swept moves cannot hit walls)"));
+
+	UNavigationSystemV1* NavSys = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	const ANavigationData* NavData = NavSys ? NavSys->GetDefaultNavDataInstance(FNavigationSystem::DontCreate) : nullptr;
+	const ARecastNavMesh* Recast = Cast<ARecastNavMesh>(NavData);
+	const TCHAR* Generation = TEXT("n/a");
+	if (NavData)
+	{
+		switch (NavData->GetRuntimeGenerationMode())
+		{
+		case ERuntimeGenerationType::Static: Generation = TEXT("Static"); break;
+		case ERuntimeGenerationType::DynamicModifiersOnly: Generation = TEXT("DynamicModifiersOnly"); break;
+		case ERuntimeGenerationType::Dynamic: Generation = TEXT("Dynamic"); break;
+		default: Generation = TEXT("Other"); break;
+		}
+	}
+
+	// One line per NPC BeginPlay. Compare Tiles/Bounds between PIE and a packaged run: a packaged game with
+	// Static generation uses the navmesh saved in the map, while the editor may rebuild it in memory.
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[NPCNavDiag] Owner=%s Root=%s Collision=%s NavData=%s Generation=%s Tiles=%d Bounds=%s"),
+		*Owner->GetName(),
+		Root ? *Root->GetClass()->GetName() : TEXT("none"),
+		*RootCollision,
+		NavData ? *NavData->GetName() : TEXT("NONE"),
+		Generation,
+		Recast ? Recast->GetNavMeshTilesCount() : -1,
+		NavData ? *NavData->GetBounds().ToString() : TEXT("n/a"));
+}
+
+void UNPCMoveToTableComponent::LogDirectMoveFallback(const TCHAR* Source) const
+{
+	// Always logged (once per move request): a direct move is a straight line and the NPC has no collision.
+	const AActor* Owner = GetOwner();
+	UE_LOG(
+		LogTemp,
+		Warning,
+		TEXT("[NPCMove][NAV_FALLBACK] %s: no navigation path, direct straight-line move. Target=%s Reason=%s From=%s To=%s"),
+		Source,
+		*CurrentMoveTargetID,
+		*CurrentMoveReason.ToString(),
+		Owner ? *Owner->GetActorLocation().ToCompactString() : TEXT("?"),
+		*TargetLocation.ToCompactString());
+}
+
+void UNPCMoveToTableComponent::LogMoveDiagStart(const TCHAR* Source) const
+{
+	if (CVarNPCMoveDiag.GetValueOnGameThread() <= 0)
+	{
+		return;
+	}
+
+	const AActor* Owner = GetOwner();
+	float PathLength = 0.0f;
+	for (int32 Index = 1; Index < CurrentPathPoints.Num(); ++Index)
+	{
+		PathLength += FVector::Dist(CurrentPathPoints[Index - 1], CurrentPathPoints[Index]);
+	}
+	const float EndGap = CurrentPathPoints.Num() > 0
+		? FVector::Dist2D(CurrentPathPoints.Last(), TargetLocation)
+		: -1.0f;
+	FString Points;
+	for (int32 Index = 0; Index < CurrentPathPoints.Num() && Index < 12; ++Index)
+	{
+		Points += FString::Printf(TEXT("%s(%.0f,%.0f)"), Index > 0 ? TEXT(" ") : TEXT(""),
+			CurrentPathPoints[Index].X, CurrentPathPoints[Index].Y);
+	}
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[NPCMoveDiag] START %s Target=%s Reason=%s From=%s To=%s Direct=%d PathPoints=%d Length=%.0f EndGap2D=%.0f Points=[%s]"),
+		Source,
+		*CurrentMoveTargetID,
+		*CurrentMoveReason.ToString(),
+		Owner ? *Owner->GetActorLocation().ToCompactString() : TEXT("?"),
+		*TargetLocation.ToCompactString(),
+		CurrentPathPoints.Num() == 0 ? 1 : 0,
+		CurrentPathPoints.Num(),
+		PathLength,
+		EndGap,
+		*Points);
+}
+
+void UNPCMoveToTableComponent::SampleMoveDiag(AActor* Owner, float DeltaTime)
+{
+	if (!Owner)
+	{
+		return;
+	}
+
+	const FVector Current = Owner->GetActorLocation();
+	if (!bMoveDiagHasSample)
+	{
+		MoveDiagLastSample = Current;
+		MoveDiagSampleTimer = 0.0f;
+		bMoveDiagHasSample = true;
+		return;
+	}
+
+	MoveDiagSampleTimer += DeltaTime;
+	if (MoveDiagSampleTimer < 0.2f)
+	{
+		return;
+	}
+	MoveDiagSampleTimer = 0.0f;
+
+	UWorld* World = Owner->GetWorld();
+	if (World && MoveDiagCrossLogs < 3 && FVector::DistSquared2D(MoveDiagLastSample, Current) > 1.0f)
+	{
+		// Trace at waist height on the Pawn channel: walls/blocking volumes block it, trigger boxes overlap.
+		const FVector Lift(0.0f, 0.0f, 80.0f);
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(NPCMoveDiag), false, Owner);
+		FHitResult Hit;
+		if (World->LineTraceSingleByChannel(Hit, MoveDiagLastSample + Lift, Current + Lift, ECC_Pawn, Params)
+			&& !Cast<APawn>(Hit.GetActor()))
+		{
+			++MoveDiagCrossLogs;
+			UE_LOG(
+				LogTemp,
+				Warning,
+				TEXT("[NPCMoveDiag] CROSSED blocking geometry Actor=%s Component=%s Hit=%s Segment=%s -> %s Target=%s Direct=%d PathIndex=%d/%d"),
+				*GetNameSafe(Hit.GetActor()),
+				*GetNameSafe(Hit.GetComponent()),
+				*Hit.ImpactPoint.ToCompactString(),
+				*MoveDiagLastSample.ToCompactString(),
+				*Current.ToCompactString(),
+				*CurrentMoveTargetID,
+				CurrentPathPoints.Num() == 0 ? 1 : 0,
+				CurrentPathIndex,
+				CurrentPathPoints.Num());
+		}
+	}
+	MoveDiagLastSample = Current;
 }
 
 void UNPCMoveToTableComponent::PrintDebugMessage(const FString& Message, const FColor& Color) const

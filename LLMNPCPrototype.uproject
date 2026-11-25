@@ -18,6 +18,10 @@
 	],
 	"Plugins": [
 		{
+			"Name": "PixelStreaming2",
+			"Enabled": true
+		},
+		{
 			"Name": "ModelingToolsEditorMode",
 			"Enabled": true,
 			"TargetAllowList": [

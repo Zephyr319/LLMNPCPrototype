@@ -4017,3 +4017,29 @@ void UNPCActionQueueComponent::HandlePostSeatingMenuHelpEnableTimerFinished()
 	UE_LOG(LogTemp, Warning, TEXT("[ActionQueue] Post seating menu guidance finished"));
 	OnPostSeatingMenuGuidanceFinished.Broadcast();
 }
+
+float UNPCActionQueueComponent::GetWorkSecondsRemaining(bool bIncludeWaterWork) const
+{
+	if (!bIsRunningQueue || (!CurrentAction.bTracksAutonomyWork && !bIncludeWaterWork) || bAutonomyWorkCompleted) { return -1.0f; }
+	if (HasActiveQueuedAnimation() && CurrentAction.Animation)
+	{
+		if (CurrentAction.AnimationLoopCount > 1 && GetWorld()) { return GetWorld()->GetTimerManager().GetTimerRemaining(QueuedAnimationTimerHandle); }
+		const float Rate = FMath::Abs(ActiveQueuedAnimationInstance->Montage_GetPlayRate(ActiveQueuedAnimationMontage));
+		return Rate > KINDA_SMALL_NUMBER ? FMath::Max(0.0f, CurrentAction.Animation->GetPlayLength()
+			- ActiveQueuedAnimationInstance->Montage_GetPosition(ActiveQueuedAnimationMontage)) / Rate : -1.0f;
+	}
+	if (CurrentAction.ActionType == ENPCQueuedActionType::Wait && GetWorld())
+	{ return GetWorld()->GetTimerManager().GetTimerRemaining(WaitTimerHandle); }
+	return -1.0f;
+}
+
+bool UNPCActionQueueComponent::SetWorkPausedForExperiment(bool bPause, bool bIncludeWaterWork)
+{
+	if (GetWorkSecondsRemaining(bIncludeWaterWork) < 0.0f || bQueuedAnimationPaused == bPause) { return false; }
+	if (HasActiveQueuedAnimation()) { return bPause ? PauseActiveQueuedAnimation() : ResumeActiveQueuedAnimation(); }
+	if (CurrentAction.ActionType != ENPCQueuedActionType::Wait || !GetWorld()) { return false; }
+	if (bPause) { GetWorld()->GetTimerManager().PauseTimer(WaitTimerHandle); }
+	else { GetWorld()->GetTimerManager().UnPauseTimer(WaitTimerHandle); }
+	bQueuedAnimationPaused = bPause;
+	return true;
+}

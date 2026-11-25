@@ -5,6 +5,28 @@
 #include "Components/Button.h"
 #include "Components/EditableTextBox.h"
 #include "Components/TextBlock.h"
+#include "Components/PanelWidget.h"
+#include "CafePanelSubsystem.h"
+#include "Engine/World.h"
+
+namespace
+{
+	// Translate the existing Blueprint button's label without replacing its layout or bindings.
+	void SetSendLabelJapanese(UWidget* Widget)
+	{
+		if (UTextBlock* Text = Cast<UTextBlock>(Widget))
+		{
+			Text->SetText(NSLOCTEXT("CafeDialogue", "Send", "送信"));
+		}
+		else if (UPanelWidget* Panel = Cast<UPanelWidget>(Widget))
+		{
+			for (int32 Index = 0; Index < Panel->GetChildrenCount(); ++Index)
+			{
+				SetSendLabelJapanese(Panel->GetChildAt(Index));
+			}
+		}
+	}
+}
 
 ULLMDialogueWidgetBase::ULLMDialogueWidgetBase(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
@@ -17,6 +39,13 @@ void ULLMDialogueWidgetBase::NativeConstruct()
 	Super::NativeConstruct();
 
 	ApplyResponseTextWrapSettings();
+	if (InputTextBox)
+	{
+		InputTextBox->SetHintText(NSLOCTEXT("CafeDialogue", "MessageHintEnter", "メッセージを入力（Enter で送信）"));
+		InputTextBox->SetClearKeyboardFocusOnCommit(false);
+		InputTextBox->OnTextCommitted.RemoveDynamic(this, &ULLMDialogueWidgetBase::HandleInputTextCommitted);
+		InputTextBox->OnTextCommitted.AddDynamic(this, &ULLMDialogueWidgetBase::HandleInputTextCommitted);
+	}
 
 	UE_LOG(LogTemp, Log, TEXT("[DialogueUI] ResponseText bound: %s"), ResponseText ? TEXT("true") : TEXT("false"));
 	UE_LOG(LogTemp, Log, TEXT("[DialogueUI] InputTextBox bound: %s"), InputTextBox ? TEXT("true") : TEXT("false"));
@@ -24,6 +53,8 @@ void ULLMDialogueWidgetBase::NativeConstruct()
 
 	if (SendButton)
 	{
+		SetSendLabelJapanese(SendButton);
+		SendButton->SetToolTipText(NSLOCTEXT("CafeDialogue", "Send", "送信"));
 		SendButton->OnClicked.RemoveDynamic(this, &ULLMDialogueWidgetBase::HandleSendButtonClicked);
 		SendButton->OnClicked.AddDynamic(this, &ULLMDialogueWidgetBase::HandleSendButtonClicked);
 		UE_LOG(LogTemp, Log, TEXT("[DialogueUI] SendButton OnClicked bound: true"));
@@ -152,14 +183,27 @@ void ULLMDialogueWidgetBase::ClearInputTextBoxSimple()
 	UE_LOG(LogTemp, Log, TEXT("[DialogueUI] ClearInputTextBoxSimple after clear: '%s'"), *TextAfterClear);
 }
 
+void ULLMDialogueWidgetBase::HandleInputTextCommitted(const FText& Text, ETextCommit::Type CommitMethod)
+{
+	// Let Slate/IME handle composing text. Focus loss, Tab and programmatic clears must not send.
+	if (CommitMethod == ETextCommit::OnEnter)
+	{
+		HandleSendButtonClicked();
+	}
+}
+
 void ULLMDialogueWidgetBase::HandleSendButtonClicked()
 {
-	UE_LOG(LogTemp, Log, TEXT("Dialogue SendButton clicked"));
-
-	if (!InputTextBox)
+	// Both Enter and the button use this path; a repeat sees the empty text cleared before broadcast.
+	if (!IsVisible() || !GetIsEnabled() || !InputTextBox || !InputTextBox->IsVisible()
+		|| !InputTextBox->GetIsEnabled() || InputTextBox->GetIsReadOnly())
 	{
-		UE_LOG(LogTemp, Warning, TEXT("[DialogueUI] InputTextBox is not bound; cannot send dialogue message"));
 		return;
+	}
+	if (GetWorld())
+	{
+		const UCafePanelSubsystem* Panels = GetWorld()->GetSubsystem<UCafePanelSubsystem>();
+		if (Panels && Panels->IsPauseMenuOpen()) { return; }
 	}
 
 	const FString RawMessage = InputTextBox->GetText().ToString();

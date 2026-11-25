@@ -1,4 +1,5 @@
 #include "STTClient.h"
+#include "CafeMenuAsync.h"
 
 #include "HttpModule.h"
 #include "Interfaces/IHttpRequest.h"
@@ -74,6 +75,8 @@ void USTTClient::TranscribeAudioFileWithId(const FString& FilePath, int32 Reques
         &USTTClient::OnSTTResponseReceivedWithId,
         RequestId
     );
+
+    CafeMenuAsync::GuardRequest(Request, CafeMenuAsync::FindWorld(this));
 
     Request->ProcessRequest();
 

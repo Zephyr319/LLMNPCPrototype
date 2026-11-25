@@ -176,7 +176,14 @@ public:
     // unparsable content). Returns the request id, or 0 when nothing was sent (OnComplete is then not called).
     int32 SendPlanArbitrationMessage(const FString& ContextJson, FOnPlanArbitrationCompleteNative OnComplete);
     // Version of the arbitration system prompt; recorded in every request context, research event and batch CSV.
-    static const TCHAR* GetPlanArbitrationPromptVersion() { return TEXT("arb_prompt_v3"); }
+    static const TCHAR* GetPlanArbitrationPromptVersion() { return TEXT("arb_prompt_v4"); }
+
+    // Step-switch arbitration (experiment only): one current-step decision while the step is paused. Own request-id
+    // counter and prompt version; shares only the HTTP/JSON transport with plan-pool arbitration. Same callback contract.
+    // v5 clarifies wait permission and evidence meaning; v4 reuses v3 prompt. Default remains 3.
+    int32 SendStepSwitchMessage(const FString& ContextJson, int32 PromptVersion, FOnPlanArbitrationCompleteNative OnComplete);
+    static const TCHAR* GetStepSwitchPromptVersion(int32 PromptVersion)
+    { return (PromptVersion == 5 || PromptVersion == 6) ? TEXT("step_switch_prompt_v5") : PromptVersion == 1 ? TEXT("step_switch_prompt_v1") : PromptVersion == 2 ? TEXT("step_switch_prompt_v2") : TEXT("step_switch_prompt_v3"); }
 
     UFUNCTION(BlueprintCallable, Category = "TTS")
     void SpeakDirectText(const FString& Text);
@@ -291,6 +298,10 @@ private:
     int32 DeferredStrategyActionQuantity;
     int32 DeferredStrategyRequestId;
     int32 PlanArbitrationRequestCounter = 0;
+    int32 StepSwitchRequestCounter = 0;
+    // JSON-mode chat request shared by the research decision calls; OnComplete fires exactly once.
+    int32 SendJsonDecisionRequest(const FString& OpenAIApiKey, const TCHAR* SystemPrompt, const FString& ContextJson,
+        int32 MaxTokens, int32 LocalRequestId, const TCHAR* LogTag, FOnPlanArbitrationCompleteNative OnComplete);
 
     void OnOpenAINormalResponseReceived(
         FHttpRequestPtr Request,

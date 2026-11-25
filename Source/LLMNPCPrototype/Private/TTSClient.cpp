@@ -1,4 +1,5 @@
 #include "TTSClient.h"
+#include "CafeMenuAsync.h"
 
 #include "HttpModule.h"
 #include "Interfaces/IHttpRequest.h"
@@ -45,6 +46,7 @@ void UTTSClient::GenerateVoice(const FString& Text)
     Request->SetHeader(TEXT("Accept"), TEXT("audio/wav"));
 
     Request->OnProcessRequestComplete().BindUObject(this, &UTTSClient::OnTTSResponseReceived);
+    CafeMenuAsync::GuardRequest(Request, CafeMenuAsync::FindWorld(this));
     Request->ProcessRequest();
 
     UE_LOG(LogTemp, Warning, TEXT("TTS request sent."));

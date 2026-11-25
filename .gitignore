@@ -67,3 +67,10 @@ tmp/
 Exports/
 NPC_Autonomy_Research_Progress_Report*.docx
 *git commit -m*
+
+# Deployment secrets and upload staging (never commit)
+Secrets/
+**/Secrets/
+openai_api_key.txt
+Windows/
+Deploy/

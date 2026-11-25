@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "Types/SlateEnums.h"
 #include "LLMDialogueWidgetBase.generated.h"
 
 class UButton;
@@ -71,6 +72,9 @@ protected:
 private:
 	UFUNCTION()
 	void HandleSendButtonClicked();
+
+	UFUNCTION()
+	void HandleInputTextCommitted(const FText& Text, ETextCommit::Type CommitMethod);
 
 	void ApplyResponseTextWrapSettings() const;
 	void SetInputControlsVisibility(ESlateVisibility InVisibility) const;

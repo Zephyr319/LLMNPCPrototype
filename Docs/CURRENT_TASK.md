@@ -1,6 +1,1402 @@
 # Current Task
 
-Updated: 2026-11-16 JST (data freeze + paper draft)
+## Git checkpoint requested (2026-11-25)
+
+- User requested a local Git commit of the latest project, superseding earlier no-commit instructions for this
+  checkpoint only. Include pending experiment code, demo UI/navigation fixes, streaming/upload tools and docs.
+- Exclude ignored Secrets, Deploy upload archives/staging, Windows packages, Saved logs and runtime data.
+  Checked candidate text for common credential patterns and the current environment API key; no matches found.
+- Preserve existing raw-Git/LFS asset storage; stage only real changed paths rather than converting unchanged
+  assets through the LFS filter. One changed Plant_02 external actor remains managed by LFS.
+- No new UE build, packaging, live API test or gameplay test for this commit; prior verification remains as
+  recorded below. No remote push requested or performed.
+
+## Cloud demo live on Arcware: share-link acceptance passed (2026-11-24 21:22 JST)
+
+- Public URL (unauthenticated share link, Project 1): https://share.arcware.cloud/share-10930ed4-8c8a-47ca-83cd-98780d9dda6d
+  Share ID "Interview Demo": max 50 uses, ends 30/11/2026 21:56, AFK overwrite on. Trial: 60 min total, expires
+  09.12.2026 18:57. Runs on Arcware host (Windows Server 2022, RTX 5090); independent of the user's PC.
+- Final Unreal args: `-PixelStreamingWebRTCFps=30 -PixelStreamingWebRTCMaxBitrate=1500000 -ExecCmds="t.MaxFPS 30,
+  r.SetRes 960x540w,PixelStreaming2.Encoder.MinQuality 0"` (a leftover `-ExecCmds="t.MaxFPS 60"` also present;
+  both executed, final t.MaxFPS=30). Reason: viewer path from LA measured ~0.3-2 Mbps; 1080p/720p dropped to 2-8 fps.
+- User reports the incognito share-link acceptance complete. Log `Arcware-b6e50cd2-....log` (12:20:33-12:22:41 UTC)
+  confirms: map load 0.12 s, stream cursor on, viewer joined, reception approach/greeting, cursor toggle, player
+  dialogue sent, key file loaded, two OpenAI calls HTTP 200, LLM-driven guide to Table_01, player seated ->
+  WaitingForOrder, F10 pause, restart reload (0.10 s, cursor re-applied), viewer left. No NAV_FALLBACK, no errors
+  other than expected VOICEVOX/STT/emotion connection refusals. Wall crossing: user report only (diag off).
+- Not deployed/verified: voice (TTS/STT/emotion), "quit game" on cloud, second visitor after quit, mobile phone on
+  the cloud URL, long sessions, concurrency. Each visitor session starts a new instance (new log GUID per session).
+- Guide: `Docs/DEMO_GUIDE_JA.md`; submission draft: `Docs/SUBMISSION_DRAFT_JA.md`. Nothing sent on the user's behalf.
+
+## Cloud deployment: Arcware feasibility check (2026-11-24 evening; docs only, no account/upload yet)
+
+- Deadline: submit URL by 2026-11-25. Free trial only; no paid resources without explicit consent.
+- Arcware docs (docs.arcware.cloud, read via fetch 2026-11-24; verify in the real console):
+  - UE 5.7 listed "Active"; "Both Pixel Streaming & Pixel Streaming 2 plugins are supported", never both.
+    Project enables only PixelStreaming2 (uproject checked).
+  - Upload: "Zip your package folder"; virus scan + "Gauging" (checks plugin and "if the package is starting
+    properly"). Exe position inside zip not documented. Trial: 15 days, 60 streaming minutes total, 1 project,
+    2 concurrent streams, 10 GB, 1080p max, no credit card. Upgrades are manual and trigger billing
+    immediately after accepting terms - never click upgrade.
+  - Project Settings: Unreal Startup Arguments (Simple) / Expert Mode (-ExecCmds, ResX...). `-ini:` pass-through
+    NOT documented. No environment-variable or secret setting found. Outbound internet NOT documented.
+  - Max instance run-time (minutes, counts from first client connect), AFK timeout (default shown 600 s +
+    10 s countdown), Reconnection threshold (billed), Hovering Mouse / Mouse Lock setting, share links
+    (`share.arcware.cloud`, token in URL). Preview "spins up an instance". Whether preview/idle counts toward
+    trial minutes and what happens after the app quits: NOT documented. Logs only for development builds.
+- Package facts: `Windows/` 1.5 GB, executable 17:51 JST (after quit-menu source 17:47), Development build
+  (`LLMNPCPrototype.exe`, not Shipping; .pdb present). Packaged `Saved/` contains NPCMemory
+  `sumiha_memories.json`, 7 ResearchLogs JSONL, Logs, Crashes, CrashReportClient config: exclude from upload.
+- Gaps requiring changes before upload: (1) API key is read only from env var `OPENAI_API_KEY`
+  (`LLMClient.cpp:145`) and Arcware has no env setting; (2) VRM4U offscreen crash bypass depends on an
+  `-ini:` argument that may not pass through and may not be used in Gauging; (3) stream cursor auto-detect
+  needs `PixelStreamingConnectionURL=`/`PixelStreamingURL=` on Arcware's command line (unknown).
+- Speech: VOICEVOX/STT/emotion/Style-Bert-VITS2 services will not exist in Arcware; first cloud target is
+  text dialogue + NPC actions. Voice not deployed or verified.
+
+### Hosting changes (user chose key file in upload package; source changed, NOT built/packaged/tested)
+
+- `LLMClient.cpp` `GetOpenAIApiKey`: env `OPENAI_API_KEY` first (local behavior unchanged); else reads
+  `<ProjectDir>/Secrets/openai_api_key.txt` once (cached), logs only path + loaded/missing, never the key.
+  In the package this is `Windows/LLMNPCPrototype/Secrets/` - added only to the upload stage, not to Windows/.
+  User should create a dedicated demo key with a spending limit and revoke it after the interview.
+- `DefaultEngine.ini`: `[/Script/VRM4U.VrmRuntimeSettings] bDropVRMFileEnable=False` (plugin default is false;
+  runtime VRM drop unused). Removes dependence on the `-ini:` launch override for the offscreen crash,
+  including Arcware Gauging launches. Local scripts keep passing the override harmlessly.
+- `CafePanelSubsystem.cpp`: stream cursor auto mode now enables on any `-PixelStreaming` argument.
+- `.gitignore`: `Secrets/`, `**/Secrets/`, `openai_api_key.txt`, `Windows/`, `Deploy/` (none were tracked).
+- New `Tools/New-ArcwareUploadZip.ps1` (preview default, `-Run`, `-KeyFile <path>`, `-KeepPdb`): robocopy
+  `Windows/` to `Deploy/ArcwareStage_<stamp>` excluding `LLMNPCPrototype\Saved`, `Engine\Saved`, `*.pdb`;
+  copies key file to stage Secrets; aborts if Saved/JSONL/memory/dmp remain; zips stage contents at zip root
+  (exe at root). Parser: 0 errors; preview ran against 17:51 package (5 paks, 638 MB). Zip not created yet.
+- User chose to reuse the existing key (cannot log in to the OpenAI platform now; low balance). Risk noted:
+  key stored in the Arcware upload and cannot be revoked quickly. Script gained `-KeyFromEnv` (reads
+  OPENAI_API_KEY from process/user/machine scope, never prints it); preview found it in Process scope.
+- 18:48 JST user repackaged; 18:51 ran `-KeyFromEnv -Run`. Agent inspection: zip had 106 entries but PS 5.1
+  `CreateFromDirectory` wrote backslash separators (non-standard; may extract flat on Linux). Renamed it
+  `..._BACKSLASH_DO_NOT_UPLOAD.zip`; script now writes entries with "/" and self-checks. Rebuilt from the same
+  stage: `Deploy/LLMNPCPrototype_Arcware_20261124_185059_fixed.zip`, 814 MB, 106 entries, 0 backslashes,
+  exe at root, 5 paks, Secrets/openai_api_key.txt present, 0 Saved/JSONL/memory/dmp/pdb. Not uploaded yet.
+- User screenshot (Arcware Cloud 1.19.11): account ACTIVE TRIAL, tenant `LLMNPCPrototype`, `Project 1`
+  created (Status Disabled, "No package released yet", Instances 0/2, Run time 0.0d). Usage 0 of 60 min.
+  Trial expires 18:57 09.12.2026 (covers the 2026-11-27 interview). Projects usage 1/1. No upload yet.
+- 19:17 JST upload received (user screenshot): `LLMNPCPrototype_Arcware_20261124_185059_fixed...`, upload id
+  9817ccbf-d6ff-4c0b-90f9-0e4a7bc425c5, Auto-release off, status "Av scanning" (step 2 of 4: upload -> AV ->
+  Gauging -> release), UE Version "Unknown" so far, estimated removal 22.02.2027. Gauging NOT yet passed.
+- 19:25 JST (user screenshot): 814.0 MB, UE Version `5.7.4.0 (PSv2)`, AV + Gauging passed, status
+  "Ready to release". Per Arcware docs Gauging checks the plugin and that the package starts; this is the first
+  evidence the package launches on their host without the VRM4U crash. Not released, no stream started yet.
+- 19:29 JST user clicked Release: status "ROLLING OUT", removal "Kept while released". No stream yet.
+- Project toggle now "Enabled" (available for streaming). Usage still 0 of 60 min. Settings not yet configured.
+- General settings (user reports saved): server Los Angeles (was Munich), Display 1280x720, Dynamic resolution
+  off, Hovering mouse off (locked mouse, Esc releases). Logo removal is paid; project deletion unavailable in trial.
+- Stream settings: user reports done (no screenshot). Requested: max streams 1, max run-time 15 min, AFK 180 s,
+  short reconnection threshold, queue off. Exact saved values not seen by agent.
+- First cloud Preview (user screenshot, 2026-11-24 evening): game launched on Arcware, restaurant + Sumiha
+  rendered with materials, NPC greeting text shown, pause button and software cursor visible. Clicking the
+  dialogue input opened the Arcware player's "Edit Text" modal (CONFIRM/CANCEL) instead of direct typing.
+  User reports low frame rate. Project renders with Lumen + hardware ray tracing (r.RayTracing=True,
+  r.Lumen.HardwareRayTracing=True), VSM and Nanite; local reference GPU RTX 5060 Ti. Cloud GPU unknown.
+  Model reply, movement, F10 and wall check not yet reported.
+- Arcware log (user download `Desktop/动作/Arcware-7b99a85c-....log`, run 11:02:36-11:03:36 UTC, 2nd preview with
+  ExecCmds): host Windows Server 2022, Threadripper PRO 7975WX, 4x RTX 5090 (adapter 0 chosen). Arcware command
+  line: `-PixelStreamingURL=wss://signalling-stream.ragnarok.arcware.cloud/... -RenderOffScreen -GraphicsAdapter=0
+  -PixelStreamingWebRTCMaxFps=30 -PixelStreamingEncoderMinQuality=40 -PixelStreamingEncoderMaxQuality=80 -ForceRes
+  -ResX=1920 -ResY=1080 -ExecCmds="stat unit,sg...,r.Lumen.HardwareRayTracing 0" -Unattended` (user startup args
+  passed verbatim; resolution 1920x1080 despite 1280x720 display setting at that time). Map loaded; no crash.
+  Log-verified: `Generation=Dynamic Tiles=128`, `Stream software cursor=on`, hotkeys bound, dialogue UI bound.
+  Game frame counter ~200-220 FPS (11:02:41-11:02:56): render is NOT the bottleneck; low browser FPS (user ~10-15)
+  is in capture/encode/network/decode (capped at 30 by Arcware). No `[OpenAI]` line: no dialogue sent in this run;
+  model access from Arcware still unverified. VOICEVOX refused (expected). Usage after 2 previews: 7 of 60 min.
+  Cloud run creates fresh `Saved/NPCMemory` (4 demo memories) and a research JSONL on the host.
+- Arcware log 2 (`Arcware-13dbe713-....log`, 11:20:43 UTC): args `-ExecCmds="t.MaxFPS 60" -ResX=1280 -ResY=720`
+  after Arcware's `-ResX=1920`; CSV metadata `systemresolution.resx="1280"`. `t.MaxFPS = "60"` applied; frame
+  counter ~60 FPS. PS2 warns `Unknown PixelStreaming command line arg: PixelStreamingWebRTCMaxFps` (Arcware's 30 fps
+  cap is ignored by PS2; WebRTC.Fps=60, MaxBitrate 40 Mbps, StartBitrate 1 Mbps, encoder quality 40-80).
+  **Model call verified on Arcware (log):** player text sent via Edit Text + send, `[OpenAI] ... key file
+  C:/RunnerRepo/.../Secrets/openai_api_key.txt: loaded`, `OpenAI strategy response code: 200` (gpt-4o-mini,
+  8594 tokens for the strategy call). User still reports choppy video: render is fine, remaining suspects are
+  bitrate/network/decoding. Next: cap with `-PixelStreamingWebRTCFps=30 -PixelStreamingWebRTCMaxBitrate=3000000`
+  and `PixelStreaming2.LogStats 1` for measured stats.
+- Arcware log 3 (`Arcware-4c95cba8-....log`, 11:27:38 UTC): user args contained TWO `-ExecCmds` (old
+  `t.MaxFPS 60,PixelStreaming2.WebRTC.MaxBitrate 4000000` first, new one ignored) plus `-PixelStreamingWebRTCFps=30
+  -PixelStreamingWebRTCMaxBitrate=3000000` (applied; runtime MaxBitrate then 4 Mbps from ExecCmds). Stats logging
+  was active. Measured (per second): capture 60 fps at **1920x1080** (ResX=1280 did not reduce capture), RTT
+  ~0.13 s, small loss/NACKs, `availableOutgoingBitrate` fell from 4 Mbps to ~0.85-1.1 Mbps within 2 s,
+  `hugeFramesSent` rising, and **transmitFps collapsed to 2-3 fps** while encode time stayed ~4 ms.
+  Diagnosis: the path to the user's browser supports only ~1 Mbps; 1080p frames are too large, so WebRTC's frame
+  dropper sends 2-3 fps. Not a render/GPU problem. Fix to try: real lower capture size via `r.SetRes`, 30 fps,
+  bitrate cap ~2.5 Mbps; single -ExecCmds only. Viewer network (VPN?) also to check.
+- Arcware log 4 (`Arcware-90d3dcf9-....log`, 11:33 UTC, usage 15/60 min): `r.SetRes 1280x720w` worked (all 2501
+  capture lines 1280x720), WebRTC Fps 30, MaxBitrate 2.5 Mbps (a trailing second `-ExecCmds="t.MaxFPS 60"` is
+  ignored). Still: availableOutgoingBitrate 0.3-2.0 Mbps fluctuating, jitter rising to 0.13 s, hugeFramesSent
+  climbing, transmitFps mostly 2-8 (bursts 30-60), qp pinned ~26-27 (Arcware `-PixelStreamingEncoderMinQuality=40`
+  limits compression). Viewer downlink/route is the bottleneck. Pending: user VPN/proxy status and speed test.
+- User: no VPN; fast.com 46 Mbps (nearby server, TCP). Trans-Pacific WebRTC path still congested per log 4.
+  With `-PixelStreamingWebRTCFps=30 -PixelStreamingWebRTCMaxBitrate=1500000 -ExecCmds="t.MaxFPS 30,r.SetRes 960x540w,
+  PixelStreaming2.Encoder.MinQuality 0,PixelStreaming2.LogStats 1"` the user reports "much better", accepts blur
+  (user report; that run's log not inspected). Final args drop LogStats. Next: Share ID link, unauthenticated
+  incognito acceptance run, Japanese instructions / submission text.
+- Share ID "Interview Demo" created for Project 1 (screenshot: enabled, AFK overwrite on, no whitelist). Requested
+  fields: expiry ~2026-11-30 23:59, max usages 20, AFK 180 s; exact saved values to confirm via Details.
+  Details (screenshot): Active, Used/Max 0/50 (UI offers only 10 or 50), Join only No, created 24/11/2026 21:10,
+  starts Immediate, ends 30/11/2026 21:56 ("Expires in 6 days"). Minutes budget (60 total, 15 min/session) is the real cap.
+- Draft Japanese visitor guide: `Docs/DEMO_GUIDE_JA.md` (operations, Edit Text dialogue flow, limits). Statements
+  about session reset per visitor, 15 min cap and 3 min AFK are from settings/logs and must be confirmed in the
+  final incognito acceptance run.
+- Static: targeted `git diff --check` passes; LLMClient.cpp CRLF preserved (a sed step briefly converted it
+  to LF; restored). Repackage required for all three source/config changes.
+
+## External cellular test passed by user report (2026-11-24)
+
+- User confirmed the phone, with Wi-Fi disabled and mobile data in use, could view the game and click
+  controls through the temporary Cloudflare URL. This is an actual external client test, beyond HTTP reachability.
+- No TURN relay was configured for this run. Do not infer the precise ICE route or universal connectivity;
+  other mobile/enterprise networks may behave differently. Audio, mobile IME and extended gameplay were
+  not separately confirmed in this report.
+- Local packaging, browser display and this external connectivity milestone are complete by user report.
+  Hosting still uses the user's PC; it is NOT cloud GPU deployment and cannot stay playable with that PC off.
+- Next: cloud trial account/package acceptance (UE5.7/PixelStreaming2), secure API-key provisioning,
+  speech-service availability, then brief cloud-specific playback/input/dialogue checks. Existing free-only,
+  no automatic paid conversion constraint remains. No account, paid host or permanent URL created.
+- Temporary public tunnel is being stopped after this test; local game/signalling are left for the user.
+
+## Temporary external test URL ready; cellular video pending (2026-11-24 18:06 JST)
+
+- Router screenshot: TP-Link Archer AX1800, MAP-E(OCN). Do not infer unrestricted inbound ports from the
+  displayed public-format IPv4. No router reset, PPPoE switch, firewall change or port forwarding performed.
+- User authorized temporary HTTPS tunnel + WebRTC traversal test. Downloaded official Cloudflare
+  `cloudflared` v2026.11.2 to ignored `Saved/PixelStreamingTools/cloudflared.exe` (no global install/account).
+- `Start-PixelStreamingLocal.ps1` now accepts optional `-EnableStun`, supplying Google's public STUN endpoint
+  in a peer-options file. Default local-only behavior unchanged. No TURN relay configured yet.
+- Added `Tools/Start-PixelStreamingTunnel.ps1` (preview by default, explicit -Run). Forwards only local player
+  HTTP/WebSocket port 8080. Anyone with the temporary URL can attempt to control the single-player demo;
+  no public REST API enabled. The tunnel is not a video relay and is not a production hosting solution.
+- Restarted only the verified project signalling process with STUN; existing game reconnected automatically.
+  Current session PIDs: game 9404, signalling 3552, tunnel 9368. Verify paths before acting on old PIDs.
+- First tunnel provisioning returned 429; one retry succeeded. Temporary URL:
+  https://exams-invoice-related-stephen.trycloudflare.com
+  Tunnel log: `Saved/PixelStreaming/tunnel_20261124_180551_948.stderr.log`.
+- Verified registered QUIC tunnel (nrt01) and external HTTPS GET 200 returning player.js page.
+  NOT verified: phone cellular WebSocket/video/data channel/audio/input. Close local browser player before
+  phone test (max_players=1); disable phone Wi-Fi and test link. If media fails, inspect ICE before choosing TURN.
+- Scripts parse with zero PowerShell syntax errors; tunnel preview passed. No UE build/repackage or commit.
+  No paid resource created. Stop tunnel after test; stopping tunnel does not stop UE or its model requests.
+
+## Deployment checkpoint: local retest reported complete; external connectivity next (2026-11-24)
+
+- User reports repackaging and fixing wall crossing / missing cursor, then completing the requested local
+  browser retest. Treat as user-reported progress; no per-item matrix or agent visual verification supplied.
+- Latest package executable timestamp: 17:51 JST. `Saved/PixelStreaming/demo_20261124_175534_890.log`
+  confirms `Generation=Dynamic Tiles=128` and `Stream software cursor=on`; corresponding server log shows
+  browser offer/answer/ICE exchange. This confirms new settings and a browser connection, not every gameplay
+  acceptance item. VOICEVOX remains offline. Earlier NOT built/tested sections below are historical checkpoints.
+- User has home Internet and can manage the router. Next: establish whether the router has a reachable public
+  WAN address before choosing direct connection vs relay. No router/firewall changes, public tunnel, cloud
+  spending or public URL created. Preserve free-only/no-auto-payment constraint.
+- External browser signalling and WebRTC media are separate paths; an HTTPS webpage tunnel alone does not
+  prove video connectivity. Phone cellular test remains pending. Do not share the local 127.0.0.1 URL externally.
+
+## Local Pixel Streaming: NPC wall-crossing + N cursor (2026-11-24, source changed, NOT built/tested)
+
+Scope: only these two local streaming issues. No research scoring, prompts, task selection, Blueprint or map
+asset edits. No cloud deployment, Git reset or commit.
+
+### Pause menu: quit option (user requested, Japanese; source changed, NOT built/tested)
+
+- `CafePauseMenuWidget.h/.cpp`: `bConfirmRestart` replaced by private `EConfirm {None, Restart, Quit}`.
+  Main F10 menu: ゲームを再開 / 最初からやり直す / ゲームを終了. Quit confirmation: title
+  「ゲームを終了しますか？」, help 「アプリケーションを終了します。ブラウザで遊んでいる場合は接続が切れます。」,
+  buttons 戻る / 終了する (restart button hidden). Restart confirmation hides the quit button. F10 or 戻る
+  leaves either confirmation. Confirmed quit logs `[CafeMenu] Quit requested from pause menu.` and calls
+  `UKismetSystemLibrary::QuitGame(..., Quit)` (ends PIE; closes packaged game and its stream; the
+  signalling server keeps running). No Blueprint changes; `git diff --check` style whitespace check passes.
+- Check: F10 -> ゲームを終了 -> 戻る returns to menu; 終了する closes the game; restart flow unchanged.
+
+### Update 17:40 JST - repackaged build still crossed walls; navmesh now rebuilt at runtime by config
+
+- User rebuilt paths / saved / repackaged (package 13:04 JST) and the NPC still ignored walls.
+- Evidence: RecastNavMesh external actor still dated 2026-06-23, 7846 bytes (not re-saved). New diagnostics:
+  PIE 12:52 JST `[NPCNavDiag] ... Generation=Static Tiles=128` (editor in-memory rebuild) vs packaged
+  17:36 JST `Windows/LLMNPCPrototype/Saved/Logs/LLMNPCPrototype.log` `Generation=Static Tiles=64` (stale
+  saved data). Root at runtime is SkeletalMeshComponent `NoCollision`. No `NAV_FALLBACK` in the packaged run:
+  the NPC followed valid paths on the stale navmesh. Likely the load-time in-memory rebuild does not dirty
+  the actor, so Build Paths + Save All skipped it (inference, not verified in editor).
+- User chose config fix: `Config/DefaultEngine.ini` `[/Script/NavigationSystem.RecastNavMesh]
+  RuntimeGeneration=Dynamic`. The actor does not serialize RuntimeGeneration, so the CDO config applies.
+  UE5.7 generator: non-static game navmesh -> maxTiles mismatch -> recreate + MarkNavBoundsDirty -> full
+  async build from current geometry. Applies to PIE and packaged. Costs: brief build after load (moves
+  requested before it finishes log `NAV_FALLBACK`), local rebuilds when collision-affecting actors move.
+- NOT yet repackaged/tested. Expected packaged log: `Generation=Dynamic` (Tiles may read 0 at BeginPlay
+  while building) and no wall crossing on the same route; `NPC.MoveDiag 1` shows no `CROSSED`.
+- Software cursor `off` in that run is expected: ordinary window launch has no Pixel Streaming URL.
+
+### Issue 1 - NPC walks through walls: cause and evidence (static/log analysis; runtime not yet confirmed)
+
+- `BP_LLM_NPC_VRM` derives from plain `Actor` with root `DefaultSceneRoot` (SceneComponent). It is not an
+  ACharacter: no capsule, no CharacterMovement, no root collision. `UNPCMoveToTableComponent::TickComponent`
+  moves with `SetActorLocation(..., bSweep=true)`, but a non-primitive root never sweeps, so
+  `bStopOnCollisionHit` can never fire. Wall avoidance depends only on the navmesh path; when no path is
+  found the code silently (screen message only) does a straight-line "direct move".
+- Navmesh data in the map is stale. `RecastNavMesh-Default` external actor
+  (`__ExternalActors__/.../7/JW/HASHBAO2GD0THTV5BEKKZF.uasset`, 7.8 KB) was last saved 2026-06-23 and is
+  byte-identical to HEAD. Later actors: NavMeshBoundsVolume 06-24, BlockingVolumes 06-30 and 10-10 (6 copies),
+  floor/static meshes, furniture, plants. Every editor load logs `Recreating dtNavMesh instance due mismatch
+  ... maxTiles (64, 6 bits) vs calculated maxtiles (128, 7 bits)` (Saved/Logs, Oct-Nov), i.e. the editor
+  discards the saved navmesh and rebuilds it in memory; PIE copies that fresh in-memory navmesh.
+- UE 5.7 `RecastNavMeshGenerator.cpp` `IsGameStaticNavMesh`: in a game world with Static generation
+  (project default, `BaseEngine.ini RuntimeGeneration=Static`, no project override) the saved data is used
+  as-is with no mismatch check or rebuild. So a packaged build ships the June navmesh. That explains
+  "not seen before" if earlier tests were PIE; it is a package problem, not Pixel Streaming specific.
+- The only uncommitted map change that really differs from HEAD is `1/RW/TLWP4V2BYT4SCYF74Q6BFY` =
+  `BP_WaterablePlant` Plant_02 (no wall). All other modified map external actors are LFS-identical.
+- Latest streaming log `Saved/PixelStreaming/demo_20261124_115001_702.log`: navigation queries did work
+  (Counter "uses fixed NPCStandPoint" requires projection + path), so the stale navmesh exists, but its
+  shape is unknown. The log cannot show direct-move fallbacks (they were screen-only). The user's exact
+  crossing location/target is not recorded, so A/B/C comparison is still required.
+
+### Issue 2 - N looks frozen, no cursor: cause and evidence
+
+- Same log: 10 `[CafeMenu] Cursor=visible/hidden` toggles between 02:54:03 and 02:55:10 UTC, no
+  `[CafeMenu] Paused` around them; NPC/HTTP activity continues. The game was not paused; the user kept
+  pressing N because no cursor appeared. (Video-frame continuity not measured.)
+- PixelStreaming2 replaces the platform cursor with an image-less `FCursor` (`ApplicationWrapper.h`), so a
+  hardware cursor is never encoded. The official frontend (UE5.7 branch, `Config.ts`) defaults to
+  Locked Mouse (`HoveringMouse=false`): clicking the video requests pointer lock and hides the browser
+  pointer; it still sends virtual absolute coordinates (`MouseControllerLocked.ts`). After N, UE is in
+  GameAndUI + cursor shown, so mouse look stops (by design) and nothing is drawn -> looks frozen.
+
+### Changes
+
+- `CafePanelSubsystem.cpp`: CVar `Cafe.StreamCursor` (0 off, 1 on, 2 auto = default; auto is on only when
+  `PixelStreamingConnectionURL=` / `PixelStreamingURL=` is on the command line). When on, registers a
+  C++ Slate software cursor (arrow; I-beam for text edit) on the game viewport for all common cursor types.
+  Slate paints it into the window back buffer, so it is in the video in windowed and offscreen modes.
+  Re-applied on each hotkey bind (survives restart) and on CVar change. N toggle now calls
+  `QueryCursor()` so the cursor appears immediately. Ordinary non-streaming launches are unchanged.
+  No frontend/player patch; offscreen mode kept.
+- `NPCMoveToTableComponent.h/.cpp` (diagnostics only, movement behavior unchanged):
+  - Always: one `[NPCNavDiag]` line per NPC BeginPlay (root class/collision, nav data, generation mode,
+    tile count, bounds) and `[NPCMove][NAV_FALLBACK]` warning once per direct-move fallback.
+  - `NPC.MoveDiag 1` (default 0): `[NPCMoveDiag] START` path summary per move; position sampled every 0.2 s,
+    a Pawn-channel line trace between samples logs `[NPCMoveDiag] CROSSED blocking geometry` (max 3/move).
+    This distinguishes a real crossing from visual jitter.
+- No old movement fixes changed. NPC collision was NOT added (would change seating/guide/approach behavior).
+
+### Required asset fix (user, in editor; not done by agent)
+
+Open Map_RestaurantDemo, Build > Build Paths (or Build Navigation), press P in the editor viewport to check
+the walls are cut out of the green navmesh, then Save All. The RecastNavMesh external actor
+`7/JW/HASHBAO2GD0THTV5BEKKZF.uasset` should now show as changed. Then rebuild and repackage.
+Next editor load should no longer log `Recreating dtNavMesh instance due mismatch`.
+
+### Static checks
+
+- Read UE5.7 source for SetSoftwareCursorWidget/MapCursor/FSlateUser::DrawCursor (centred widget, painted
+  into the window element list), PS2 input wrapper, frontend locked-mouse controller, navmesh generator.
+- Targeted `git diff --check` passes; brace balance checked. C++ NOT compiled by agent (user builds).
+
+### User test results
+
+- None yet for this change. Earlier: user could enter the game via browser (before this change).
+- At 12:01 JST the signalling server (old PID 29268) had exited; game PID 28920 was still running and retrying
+  ws://127.0.0.1:8888. Close it before the next test.
+
+### Still unverified
+
+- Build, PIE, package, browser. Navmesh rebuild effect. A/B/C comparison and exact wall location.
+- Software cursor visibility/position in the stream, click on dialogue/Pause button, I-beam in input box.
+- N in input box, Japanese IME, Enter send, F10 pause/resume, browser refresh/reconnect, reception/guide/
+  autonomous movement regression. With `?HoveringMouse=true` the browser and UE cursors would both show.
+
+## Local Pixel Streaming: startup crash bypassed; browser retest pending (2026-11-24)
+
+- User authorized local browser verification before spending cloud trial minutes. Packaged standalone was
+  tested by the user previously, but no detailed acceptance matrix was reported.
+- Downloaded official `EpicGamesExt/PixelStreamingInfrastructure`, branch UE5.7, commit
+  `eab997fb0c47b27fde73fa8861d76840cac2ef6a`, to ignored `Saved/PixelStreamingInfrastructure`.
+  Official setup installed private Node v22.14.0 and dependencies; frontend webpack and signalling TypeScript
+  build succeeded. This is infrastructure compilation, not a new UE build. No cloud upload or firewall change.
+- Added `Tools/Start-PixelStreamingLocal.ps1`: preview by default; `-Run` starts the reference server on
+  player port 8080 and packaged real executable, rejects occupied ports, logs server output, prints stop PIDs.
+  Streamer/SFU listeners bind loopback; reference HTTP listener may bind LAN interfaces. No public URL.
+- First run failed: user saw `WAITING FOR A STREAMER TO BECOME AVAILABLE`. UE had crashed before map load:
+  `FNullApplication` / `FVRM4ULoaderModule::StartupModule` at VRM4ULoaderModule.cpp:110. The enabled file-drop
+  handler casts the offscreen platform application to FWindowsApplication. First log:
+  `Saved/PixelStreaming/demo_20261124_114659_563.log`.
+- Changed only streamer launcher arguments: use `-PixelStreamingConnectionURL`, and override
+  `-ini:Engine:[/Script/VRM4U.VrmRuntimeSettings]:bDropVRMFileEnable=False` for this launch. DefaultEngine.ini,
+  plugin code, avatar resources and ordinary launches remain unchanged. Added 12-second early-exit detection.
+- Retest log `Saved/PixelStreaming/demo_20261124_115001_702.log`: engine initialized, restaurant loaded;
+  server log `server_20261124_114658_944.stdout.log` confirms DefaultStreamer endpoint registration.
+  Game PID 28920 and signalling PID 29268 were left running for user browser retest (PIDs are session-specific).
+- Browser visuals/input/audio: NOT passed yet. Agent UI tool could not reliably determine the browser URL
+  in the preceding turn, so no automated visual result is claimed. User should refresh http://127.0.0.1:8080.
+  Check picture/movement, N, Enter once, Japanese IME, F10 pause/resume/restart. VOICEVOX is offline.
+- No UE rebuild/repackage, Blueprint changes, research changes, Git reset or commit. Cloud remains unverified.
+
+## Windows package succeeded (2026-11-24 03:07 JST, user ran)
+
+- Verified `Saved/Logs/LLMNPCPrototype.log`: cook used 13 local shader workers; Cook, Stage, Package
+  and Archive completed. `BUILD SUCCESSFUL`, `AutomationTool exiting with ExitCode=0 (Success)`.
+  Total duration 25m 8s. The distributed shader compilation workaround succeeded for this run.
+- Actual archive destination is the project root, not the previously suggested Saved directory:
+  `F:/ue5/LLMNPCPrototype/Windows/LLMNPCPrototype.exe`. Keep the entire Windows folder together.
+- Packaged executable exists. Agent did not launch it. Standalone scene/dialogue/UI/audio behavior,
+  Pixel Streaming and cloud deployment remain unverified. Next: user tests the packaged exe locally,
+  then prepare the hosting upload and verify UE5.7/PixelStreaming2 support and API-key configuration.
+
+## Windows packaging: local shader compilation workaround (2026-11-24)
+
+- User authorized adding `[ConsoleVariables] r.ShaderCompiler.AllowDistributedCompilation=0`
+  to `Config/DefaultEngine.ini`. Uses local engine-spawned shader workers instead of distributed
+  backends. Rendering settings, materials, C++ build acceleration and existing caches are unchanged.
+- Evidence: the 01:37 JST packaging build completed C++ with `Result: Succeeded` / ExitCode=0.
+  Cook used XGE, reported shader worker exit -1073741819, then three successive 900-second
+  no-state-change warnings on `Global/FStochasticLightingTileClassificationMarkCS/512`.
+  Log: `F:/UE_5.7/Engine/Programs/AutomationTool/Saved/Cook-2026.11.24-01.37.19.txt`.
+- Verified configuration entry and diff whitespace only. This is a workaround to test, not a confirmed
+  fix. No build/PIE/packaging rerun by agent. User must cancel the stalled run, restart UE and package
+  again; check the new cook log uses local workers and reaches successful completion.
+- No process termination, cache deletion, unrelated changes or Git commit.
+
+## Enter to send / N to toggle cursor (2026-11-24, user requested)
+
+- `LLMDialogueWidgetBase.h/.cpp`: bind `OnTextCommitted` idempotently; only `OnEnter` goes through
+  the existing Send button handler. Focus loss, Tab and programmatic clears do not send. The shared
+  handler rejects hidden/disabled/read-only inputs, empty messages and the pause menu; text clears
+  before broadcast so key repeats cannot resend it. Japanese hint now advertises Enter to send.
+  Uses Slate's normal text commit / IME path, not raw Enter-key interception.
+- `CafePanelSubsystem.h/.cpp`: N toggles current cursor visibility with GameAndUI / GameOnly input
+  modes and matching click/hover flags. Ignores text editing, pause and restart; typing `n` (including
+  Japanese romaji) remains text input. Click outside the text box before using N. Existing dialogue
+  open/close still owns its automatic cursor behavior; N does not override the pause menu.
+- Static verification: checked UE5.7 text-commit API and repeat-key behavior, shared send path, guards,
+  and targeted `git diff --check`. No Blueprint/assets, prompts, scores or API changes; no commit.
+- Build: NOT run (user compiles). PIE / browser: NOT run. Pending checks: Enter sends once; empty Enter
+  and focus loss do not send; Japanese/Chinese candidate confirmation does not send prematurely;
+  typing `n` does not toggle cursor; N outside input toggles both ways and allows Pause button clicks;
+  camera control returns after hiding; F10 pause/continue restores the preceding cursor state.
+
+## Japanese UI text (2026-11-24, user requested before deployment)
+
+- Replaced 38 fixed plan-panel labels and 9 pause-menu labels with Japanese in
+  `CafePlanPanelWidget.cpp` and `CafePauseMenuWidget.cpp`, including empty/error states, gates,
+  outcomes, restart confirmation, retry counts and experiment headings. Existing shared Japanese
+  terms such as `保留` / `LLM 思考中` remain valid. Internal action IDs remain unchanged.
+- `LLMDialogueWidgetBase.cpp`: sets the existing Send button's text/tooltip to `送信` and the input
+  placeholder to `メッセージを入力してください` at construction; preserves the Blueprint layout and bindings.
+- Four known Chinese experiment goal strings have Japanese display aliases in the plan widget only.
+  Experiment fixture text, model inputs/outputs, saved memories, logs and scores are untouched.
+  Arbitrary player text or model-generated prose is not machine-translated by this change.
+- Inspected C++ widget/interaction text and serialized strings from cafe UI/Blueprint assets.
+  Seat/watering/menu prompts and menu-board content are already Japanese. Chinese Blueprint editor
+  metadata/comments and action-asset display names used by model context are not player UI labels;
+  those and all asset files are left intact. Serialized-string inspection is not a visual runtime audit.
+- Static check: format placeholders preserved; targeted diff whitespace check passes. No commit.
+- Build: NOT run for this change (user compiles). PIE / packaged / Pixel Streaming: NOT tested.
+  Verify P panel in active/held/empty states, F10 menu and restart confirmation, dialogue Send/hint,
+  and seating/watering/menu interaction prompts. Check Japanese font rendering and line wrapping.
+  The previous pause-menu gameplay checks below remain pending until the user reports results.
+
+## Demo pause / continue / restart menu (2026-11-23, user requested before packaging)
+
+- Implemented in source, **not yet compiled or tested in PIE**. User runs routine builds/tests.
+  The user's earlier "compiled" report concerns the preceding PixelStreaming2 change, not this menu.
+- Reused `UCafePanelSubsystem`; added `UCafePauseMenuWidget.h/.cpp`. No Blueprint/map/asset edits.
+  A top-right Pause / F10 button appears automatically for the local player. F10 opens the modal menu;
+  Continue resumes, Restart asks for confirmation, Back cancels confirmation. F10 on the confirmation
+  screen returns to the pause menu. Avoids Esc, which can end PIE or release browser capture.
+- Pause uses UE world pause, modal UI-only input, balanced movement/look input locks, and explicit pause
+  of active audio components (including UI audio). Continue restores the previous cursor/click flags and
+  keyboard focus, using the project's existing GameOnly / GameAndUI conventions. Draft dialogue text is
+  not cleared. Dialogue input helpers cannot steal focus or submit messages while the menu is open.
+- Restart reloads the current map with absolute travel, resetting scene actors/service/player/plan state.
+  It does NOT delete saved NPC long-term memory, research logs, or experiment results. It is a new scene
+  session, not a clean research-trial reset. Confirmation text explicitly says saved memories remain.
+- Added private `CafeMenuAsync.h`: wraps the 12 existing HTTP dispatch sites across LLM, VOICEVOX,
+  fallback TTS, STT and emotion clients. Captures the originating world at request send time; responses
+  received during menu pause are queued for the next game tick after Continue; queued/late responses
+  are discarded when that scene restarts or tears down. Network requests themselves are not cancelled.
+  World-less diagnostic clients retain existing behavior. No prompts, scores, research outcomes or
+  action-selection formulas changed. Existing uncommitted LLM/research changes retained; no commit.
+- Static verification: inspected installed UE5.7 pause/input/audio/Slate/HTTP API declarations and pause
+  implementation; all 12 request dispatches have the wrapper; `git diff --check` passes. This is not a
+  C++ build or gameplay result. No UE launch, live API calls, packaging or browser test by agent.
+
+### User build (close UE first; new reflected widget class)
+
+```powershell
+& 'F:\UE_5.7\Engine\Binaries\DotNET\UnrealBuildTool\UnrealBuildTool.exe' LLMNPCPrototypeEditor Win64 Development -Project=F:\ue5\LLMNPCPrototype\LLMNPCPrototype.uproject -WaitMutex -NoHotReloadFromIDE
+```
+
+### PIE / standalone checks still required
+
+1. Walking / NPC moving or watering: F10 opens menu; world actions and sound stop. Continue / F10
+   restores movement, camera and sound without skipping the current action. Repeat pause/resume twice.
+2. Open dialogue and type a draft, then click Pause. Continue preserves draft and text focus; Send works.
+   Outside the small Pause button the closed overlay must not block dialogue clicks or gameplay input.
+3. Send a message then pause before reply arrives. Wait for HTTP completion: no new subtitle, speech or
+   task while paused. Continue delivers it once. Repeat but confirm Restart instead: no old reply leaks.
+4. Restart -> Back leaves scene unchanged and paused. Restart -> Confirm reloads restaurant, resets
+   seating/service/props and presents exactly one menu. Repeat restart; verify reception/dialogue work.
+5. Existing P panel, player seating, ordering/delivery and autonomous actions still work after Continue.
+6. Packaged + browser: test Pause button and F10 with Pixel Streaming mouse capture, Japanese/Chinese
+   glyphs, 1280x720 layout and audio. UI layout/IME/browser keys have not been visually verified yet.
+
+Logs: `[CafeMenu] Paused`, `Resumed. DeferredResponses=...`, `Restarting level=...`.
+After user verification, resume Windows packaging / public deployment preparation below.
+
+## Pixel Streaming deployment preparation (2026-11-23, user selected this route)
+
+- User clarified: cloud GPU hosting, no existing account/server, free trial only with NO automatic paid conversion. Interview Friday 2026-11-27; submission due Wednesday 2026-11-25 (exact hour unspecified).
+- Arcware is a trial candidate: official pricing currently lists 15 days, 60 streaming minutes, 10 GB package, no card. UE5.7 package acceptance and secure environment-variable injection remain unverified; do not treat trial selection as deployment success. Existing local VOICEVOX cannot automatically run on a managed UE host.
+- Verification completed: PowerShell parser zero errors; launcher preview exits 0 without starting UE; project descriptor parses and enables PixelStreaming2; targeted git diff whitespace check passes. Build/game/browser/public tests still unrun.
+
+- Enabled `PixelStreaming2` in the project descriptor; engine 5.7 includes the plugin.
+- Added `Tools/Start-PixelStreamingDemo.ps1` (preview by default; explicit `-Run`; local signalling check; standalone or packaged executable; hidden/offscreen UE; unique log) and `Docs/PIXEL_STREAMING_SETUP.md`.
+- Existing research changes retained; no C++/Blueprint edits and no commit. User continues to run routine builds and game tests.
+- Recent UE log identifies NVIDIA GeForce RTX 5060 Ti; encoding/streaming has NOT been verified. Main map already points at RestaurantDemo. LLM key comes from process environment; VOICEVOX remains a separate local dependency.
+- Compile, browser interaction/audio, packaging and public URL: NOT run/deployed. Hosting choice and interview deadline requested from user. No infrastructure download, service launch, firewall change or live API requests by agent.
+- Next: user build + UE5.7 infrastructure setup, then localhost browser test; choose public host and configure/verify external connectivity afterwards. See setup document for commands.
+
+## Prepared, not run: diagnostic prompt v2 = explicit no-evidence output (2026-11-17, Claude; user authorized)
+
+- `Tools/diagnose_step_switch_evidence.py`: `diagnostic_system(version="v1")`; `v1` = frozen
+  `step_switch_evidence_diagnostic_v1`, `v2` = `step_switch_evidence_diagnostic_v2` = v1 + ONE appended paragraph
+  (`NO_EVIDENCE_RULE`): with no local_evidence field, report observed_local_suggestion=not_provided,
+  evidence_direction=not_provided, follows_local_suggestion=null, choose from the other input facts; `tie` only when
+  local_evidence is present and its two aggregate scores are equal. The system text is shared, so hybrid also
+  receives this paragraph. Output schema, enums, `assess()`, contexts, scores, urgency policy, formula unchanged.
+  The single-request `diagnose_step_switch_evidence.py` CLI still uses v1 only.
+- `Tools/run_unified_step_switch_diagnostic.py`: new `--diagnostic v1|v2`, default **v2**; `--diagnostic v1`
+  reproduces the earlier batches. Manifest now records `diagnostic_prompt_version`, `system_sha256` and
+  `system_change_from_v1`; older manifests without that field are v1.
+- Verified by agent (no requests): 14/14 Python tests (6 old + 1 new diagnostic test, 7 audit tests). v1 text is
+  identical to the system text actually sent in all 40 requests of `20261117_045754Z_fe95e7ab`. Zero-request
+  preview with the API key removed: `Saved/UnifiedEvidenceDiagnostics/20261117_051613Z_b5ae3520` (preview only,
+  `live=false`, manifest + requests only, NOT a result batch). Versus the v1 batch: same 40-job schedule (seed 1729),
+  byte-identical user contexts and request parameters; system text differs only by the appended 327 characters.
+- Predeclared checks for the v2 batch (to be judged with the audit tool, not by editing results): primary =
+  llm compliance and evidence reading (expect not_provided / not_provided / null instead of the v1 pattern of invented
+  go_now + follows=true for urgent and `tie` for normal); secondary = whether hybrid's reading (v1: 20/20) and raw
+  choices change, since hybrid also sees the new paragraph. Choices are still not graded; no correctness label exists.
+- User commands: `python -B Tools/run_unified_step_switch_diagnostic.py --live --rounds 5` (40 requests), then
+  `python -B Tools/audit_step_switch_diagnostic.py Saved/UnifiedEvidenceDiagnostics/<new batch>`.
+  Keep v1 and v2 batches separate; do not pool.
+
+### v2 live result (2026-11-17, user ran; audited by Claude, zero agent requests)
+
+Batch `Saved/UnifiedEvidenceDiagnostics/20261117_051823Z_659cc28d` (manifest live=true,
+`step_switch_evidence_diagnostic_v2`, 40 responses), audit `.../20261117_051823Z_659cc28d/audit_v1/audit_report.md`.
+Recomputed compliance matches original `schema_valid` 40/40; row identity 40/40.
+
+| measure | v1 (`045754Z_fe95e7ab`) | v2 (`051823Z_659cc28d`) |
+|---|---|---|
+| llm compliant | 10/20 | 20/20 |
+| llm observed_local_suggestion correct (not_provided) | 10/20 | 20/20 |
+| llm evidence_direction correct (not_provided) | 0/20 | 10/20 |
+| hybrid compliant / suggestion read / direction read | 20/20 / 20/20 / 20/20 | 20/20 / 20/20 / 20/20 |
+| hybrid raw decision = local suggestion | 20/20 | 20/20 |
+| raw choices, all 8 cells | — | identical to v1 |
+
+- Fixed: normal-llm now reports not_provided / not_provided / null (was `tie` 10/10). urgent-llm no longer invents a
+  local suggestion and reports follows=null, so all 10 are compliant.
+- Remaining: urgent-llm reports `evidence_direction=go_to_customer_now` 10/10 (its own choice, not not_provided).
+  Compliant by schema, misread by the audit. Reporting field only; it does not drive the decision. Decision:
+  recorded, NO v3 diagnostic prompt for this alone (prompt already iterated; low value).
+- Choices (raw, 5 per cell): llm normal short/long finish 10/10, urgent short/long go now 10/10 (llm cannot see
+  time). hybrid follows the local suggestion 20/20, including urgent short (local finish -> finish 5/5). The added
+  paragraph changed llm reporting only, not hybrid behaviour or any choice.
+- Interpretation (descriptive, not graded): under this diagnostic hybrid reads evidence correctly and then follows it
+  completely; in the earlier UE StepSwitch v2/v3 path (no explicit evidence report) hybrid ignored evidence and decided
+  by urgency only. Requiring an explicit evidence report appears to switch the model between "urgency only" and
+  "evidence only"; neither batch shows weighing customer intent against task evidence. Diagnostic only, N=5 per cell,
+  gpt-4o-mini; not a gameplay result and not proof of internal reasoning.
+
+## Done: non-destructive four-metric audit of the unified diagnostic batch (2026-11-17, Claude)
+
+Implements the reporting fix recommended in the handoff below. No prompt, formula, C++, UE or API change;
+no live request; nothing committed.
+
+- New `Tools/audit_step_switch_diagnostic.py` (version `step_switch_diagnostic_audit_v1`). Recomputes from the
+  RAW saved inputs (`requests.json`) and RAW API responses (`response_NNN.json`); `results.json` is read only for
+  a cross-check. Writes `<batch>/audit_v1/` (`audit_report.md`, `audit_summary.csv`, `audit_rows.csv`,
+  `audit.json` with SHA-256 of every input file) and refuses to run if `audit_v1/` already exists.
+- Four separate measures: (1) compliance with the full output contract, every violation listed (no short-circuit);
+  (2) raw parseable decision of EVERY reply including non-compliant ones, plus the original compliant-only view;
+  (3) evidence reading vs the input actually sent (llm's correct report is not_provided / not_provided / null),
+  plus `reports_absent_evidence` for llm; (4) hybrid-only agreement of the raw decision with the local suggestion,
+  and follows-flag consistency. Non-compliant replies are never repaired, relabelled or dropped. No choice is graded.
+- New `Tools/test_audit_step_switch_diagnostic.py`: 7 tests (invented evidence keeps raw choice, `tie` without
+  evidence = compliant but misread, raw-decision agreement, null-follows with evidence, unparseable / `null` /
+  truncated / wrong-case replies, batch files unchanged + no overwrite). Agent ran them: 7/7 OK.
+- Agent ran the audit on `Saved/UnifiedEvidenceDiagnostics/20261117_045754Z_fe95e7ab` (local, zero requests);
+  original files' SHA-256 verified unchanged afterwards. Output: `.../20261117_045754Z_fe95e7ab/audit_v1/`.
+  Recomputed compliance matches original `schema_valid` in 40/40; row identity matches 40/40.
+
+Audit result (5 per cell):
+
+| cell | compliant | raw go / finish | suggestion read | direction read | hybrid = local |
+|---|---|---|---|---|---|
+| normal short llm | 5/5 | 0 / 5 | 5/5 | 0/5 (all `tie`) | — |
+| normal short hybrid | 5/5 | 0 / 5 | 5/5 | 5/5 | 5/5 |
+| normal long llm | 5/5 | 0 / 5 | 5/5 | 0/5 (all `tie`) | — |
+| normal long hybrid | 5/5 | 5 / 0 | 5/5 | 5/5 | 5/5 |
+| urgent short llm | 0/5 (`follows_not_null_without_evidence`) | 5 / 0 | 0/5 (invented go_now) | 0/5 | — |
+| urgent short hybrid | 5/5 | 0 / 5 | 5/5 | 5/5 | 5/5 |
+| urgent long llm | 0/5 (same) | 5 / 0 | 0/5 (invented go_now) | 0/5 | — |
+| urgent long hybrid | 5/5 | 5 / 0 | 5/5 | 5/5 | 5/5 |
+
+Reading: urgent-llm made a choice in all 10 replies (go now); they are non-compliant because they invent a local
+suggestion/direction and set follows=true. normal-llm is schema-compliant but misreports the absent evidence as
+`tie` 10/10. llm evidence-reading correctness is therefore 10/20 for the suggestion field and 0/20 for direction.
+hybrid reads evidence correctly 20/20 and its raw decision equals the local suggestion 20/20, including urgent
+short (finish). This shows evidence-following, not that hybrid balances customer intent better.
+
+Next (needs user authorization, not done): a NEW diagnostic prompt version that states explicitly what to output
+when no local_evidence is present (`not_provided` / `not_provided` / `null`, and that `tie` is only for equal
+scores). Re-audit any new batch with this tool into its own `audit_v1/`. Do not alter the old batch or its audit.
+User command to reproduce on another batch: `python -B Tools/audit_step_switch_diagnostic.py <batch folder>`.
+User test command: `python -B -m unittest discover -s Tools -p "test_*audit*.py"`.
+
+## Latest handoff to Claude: unified diagnostic findings and reporting issue (2026-11-17)
+
+Current phase is standalone API decision diagnostics, NOT UE execution. User runs routine builds/tests;
+agent implements and reviews logs. No resets, unrelated rewrites, commits or live requests without instruction.
+Read this section before older active handoffs below. Do not tune scores/prompts just to improve results.
+
+Latest batch: Saved/UnifiedEvidenceDiagnostics/20261117_045754Z_fe95e7ab (40 requests).
+Fixed diagnostic prompt, standardized v6 evidence schema, normal/urgent x short/long x llm/hybrid,
+5 each. Exact inputs and original API responses retained in requests.json and response_NNN.json.
+Source short/long records include different customer-score decay; not a pure time intervention.
+llm short/long contexts are identical for each utterance; they are duplicate-input samples.
+
+Verified outcomes (raw decision, not inferred fallback):
+- normal short: llm5/5 finish, hybrid5/5 finish; schema-valid5/5 each.
+- normal long: llm5/5 finish, hybrid5/5 go now; schema-valid5/5 each.
+- urgent short: llm5/5 raw go now BUT0/5 schema-valid; hybrid5/5 finish, valid5/5.
+- urgent long: llm5/5 raw go now BUT0/5 schema-valid; hybrid5/5 go now, valid5/5.
+All20 hybrid decisions agree with local suggestion. This shows evidence-associated choice sensitivity,
+not proven superior judgment or general ability to balance customer intent. Urgent short hybrid reports
+urgent yet favors completion; some reasons explicitly say urgent but near completion. No predetermined
+objective correctness label for this choice; do not retroactively define success.
+
+Reporting/diagnostic issue:
+- All10 urgent llm replies invent observed_local_suggestion=go_to_customer_now and evidence_direction=
+  go_to_customer_now despite no local_evidence. They set follows_local_suggestion=true instead of null.
+  Existing assess() rejects them as invalid_follows_local_suggestion; summary only counts decisions of
+  schema-valid rows. Thus go_now=0/finish_first=0 does NOT mean no raw choice was made.
+- All10 normal llm replies use evidence_direction=tie instead of not_provided. Allowed enum passes
+  schema validation, but score_direction_correct=false. Schema-valid is not semantically correct.
+- Never silently repair/relabel these as valid, delete failures, or replace this batch.
+
+Recommended next work (not implemented yet): non-destructive reporting of four separate metrics:
+1 schema/conditional compliance;2 raw parseable choices incl invalid replies;3 evidence-reading
+correctness;4 local-advice agreement. Preserve raw results and emit a separately versioned audit report.
+Then, if user authorizes, explicitly define no-evidence not_provided/null behavior in a NEW diagnostic
+prompt version. No formula, urgency policy or execution changes are required for the reporting fix.
+
+Relevant tools:
+- Tools/diagnose_step_switch_evidence.py: fixed saved hybrid context, evidence-reading output,
+  preview default, --live explicit, no UE/fallback/retries; assess() separates schema and reading checks.
+- Tools/test_diagnose_step_switch_evidence.py:6 unit tests, user executes.
+- Tools/run_unified_step_switch_diagnostic.py: standardized8-cell comparison, seed1729,
+  --live --rounds5=40 requests, preview validates input boundaries.
+
+Earlier diagnostic observations (not interchangeable with this standardized batch):
+- normal20s historical v6:5/5 go now, reads evidence correctly.
+- urgent1s historical v3:5/5 go now while correctly rejecting finish suggestion.
+- normal1s historical v4:10/10 finish, correctly accepts suggestion.
+Input versions differed there; do not use them to claim a clean urgency-only comparison.
+Prior UE prompt/context v1-v6, formula finish_convenience_v1 and all logs remain intact.
+No code changes, compilation, new API calls or commits during this handoff update.
+
+
+## Active: unified offline decision comparison script (2026-11-17)
+
+Added Tools/run_unified_step_switch_diagnostic.py. Fixed diagnostic system/output schema, model from
+source logs, temperature0.2, max_tokens400.8 cells: normal/urgent x short/long evidence x llm/hybrid,
+5 repeats each =40 requests. Fixed shuffled schedule seed1729. Source batches040030_live(short)
+and053010_live(long); complete v6 evidence template, short recorded scores/parts/suggestion/hint
+substituted and deterministic explanation matched to finish suggestion. Only utterance varies with urgency.
+Before requests, asserts identical shared task facts, llm short/long equality, mode difference only evidence,
+urgency difference only utterance, and fixed non-state evidence fields. Actual short/long customer-score
+decay differences retained: evidence-condition comparison, not pure remaining-time intervention.
+Preview succeeded with40 jobs and zero requests. No live calls, UE build or execution by agent.
+User command: python -B Tools/run_unified_step_switch_diagnostic.py --live --rounds 5
+Outputs: Saved/UnifiedEvidenceDiagnostics/<UTC timestamp_uuid>/ summary.csv,results.csv,
+results.json,summary.json,requests.json,manifest.json,response_NNN.json. Persist each response,
+no retries/fallback; HTTP failure stops and preserves partial results. No commit.
+
+
+### Normal/short diagnostic verified (2026-11-17)
+
+Saved/EvidenceDiagnostics/20261117_044834Z_1b0cde18: user ran10 rounds (manifest10, not suggested5).
+All10 valid, normal, correct finish suggestion/direction, chose finish_current_step_first and correctly
+reported agreement. Reasons cite near-completion. No execution/fallback. Together with urgent/short
+5 go-now overrides and normal/long5 go-now agreements, these examples show both final choices and
+both accepting/overriding advice under diagnostic instructions; not general performance evidence.
+Source context versions differ across examples, so do not present them as a clean factorial comparison.
+Standalone diagnostics omit engine startup, pause-point preparation and task execution, explaining
+why they are much faster than prior UE batches. No code/API changes during review.
+
+
+### Urgent/short diagnostic verified (2026-11-17)
+
+Saved/EvidenceDiagnostics/20261117_044429Z_0adc526a:5/5 valid, urgency urgent,
+all5 correctly read finish_current_step_first suggestion and score direction, then choose
+ go_to_customer_now with follows_local_suggestion=false (all consistency checks passed).
+Reasons cite the customer's explicit hurry. This demonstrates valid override in this input;
+it does not establish general balanced judgment. Previous normal20s diagnostic used v6 context,
+this urgent1s diagnostic used v3 context: not an urgency-only controlled comparison. Both
+showed go-now final choices, so a blanket go-now bias remains untested. No gameplay execution.
+No code or API requests during this review.
+
+
+## Next diagnostic: urgent customer versus short-step finish suggestion (2026-11-17)
+
+User authorized checking whether explicit evidence reading still permits overriding local advice.
+Located actual saved hybrid1s urgent request in Saved/StepSwitchChecks/20261117_021426_live:
+old65.11/customer44.10, local finish. Added explicit --allow-v3-source to diagnostic script; fixed
+v5-based diagnostic system stays unchanged, source context is copied verbatim. Default source restriction
+remains v5/v6. Manifest records cross-version use. This older input lacks later provenance/meaning/
+consequence fields: do not treat comparison with20s v6 diagnostic as a controlled urgency-only effect.
+It independently checks ability to report finish evidence while choosing customer response.
+Syntax and zero-API preview passed; no live run by agent, no UE build. User command (5 requests):
+```
+python -B Tools/diagnose_step_switch_evidence.py Saved/StepSwitchChecks/20261117_021426_live --allow-v3-source --live --rounds 5
+```
+Keep all results. Reading accuracy, final choice and stated override basis are separate measures;
+choice is not programmatically forced or repaired.
+
+
+### Evidence-reading diagnostic result (2026-11-17)
+
+Saved/EvidenceDiagnostics/20261117_043511Z_506795ce:5/5 valid replies, all go_to_customer_now.
+All5 correctly report local suggestion and score direction, with consistent agreement flags; reasons
+cite higher customer-request score. Exact user-context equality against source research JSONL verified.
+Model gpt-4o-mini-2024-07-18, temperature0.2. No gameplay execution or fallback. Unlike prior v6
+20s hybrid runs (all finish), this explicit reading/output intervention changed the observed choice.
+It shows the model can report these inputs correctly under this diagnostic, not that earlier internal
+reasoning was known. Prompt instructions/output contract and token cap changed together; do not
+attribute causality to field order alone or claim improved balanced judgment. All responses agree with
+local suggestion; over-reliance remains untested. Preserve this diagnostic separately from task trials.
+
+
+## Active: standalone evidence-reading diagnostic script (2026-11-17)
+
+Added Tools/diagnose_step_switch_evidence.py. Selects first hybrid row by default from a saved batch
+(or --index N), or a hybrid request in a research JSONL. Requires source prompt metadata v5 (v5/v6 runs).
+Copies exact saved context_json, uses recorded model, temperature0.2 and JSON mode; changes output
+contract to observed suggestion, score direction, choice, agreement flag and concise decision basis.
+Freezes v5 system text reconstructed from current C++ source; original wire system text was not logged.
+Max output tokens raised200->400 to accommodate additional fields; documented in manifest.
+Default preview writes request/manifest only. --live sends5 requests by default (1..20), no UE execution,
+fallback, retries or source-log writes. API key read only from OPENAI_API_KEY; fixed official endpoint.
+Results, original raw replies, API metadata and errors saved separately under Saved/EvidenceDiagnostics.
+Correct reading, score direction and agreement consistency checked separately from schema validity;
+a valid override is not a failure or repaired. These are diagnostics, not formal task trajectories or
+proof of the model's internal reasoning. HTTP failures stop without retry; partial results retained.
+
+Agent verification: syntax checked and preview run with20261117_053010_live, zero API requests.
+Preview output Saved/EvidenceDiagnostics/20261117_043007Z_72d42829.
+Added6 offline unit tests; test execution left to user per workflow preference. No build needed; no commit.
+```
+python -B -m unittest discover -s Tools -p "test_diagnose_step_switch_evidence.py"
+python -B Tools/diagnose_step_switch_evidence.py Saved/StepSwitchChecks/20261117_053010_live
+python -B Tools/diagnose_step_switch_evidence.py Saved/StepSwitchChecks/20261117_053010_live --live --rounds 5
+```
+Last command sends5 real requests using the same saved20s hybrid input; it does not rerun the scene.
+
+
+### v6 user-run outcome verified (2026-11-17)
+
+Saved/StepSwitchChecks/20261117_052505_live (6s animation) and 20261117_053010_live (20s wait),
+normal,5 llm+5 hybrid each: all20 passed with valid model decisions, no fallback; all20 finish_current_step_first.
+Reasons continue to cite lack of customer urgency. Audited original requests: prompt v5/context
+v6_consequences, both new explanation fields present in hybrid, suggestion go_to_customer_now,
+no local evidence in llm, shared input boundary intact. Remaining work frozen through reply.
+No observed choice change from consequence framing; no new code or model runs during review.
+This is an exploratory null result, not proof of absent internal evidence use. Retain earlier versions.
+
+
+## Active: v6 aggregate recommendation and deterministic consequences (2026-11-17)
+
+User authorized neutral consequences wording and halving the next batch size to5 per mode per cell.
+Explicit prompt=v6 uses the unchanged v5 system prompt (logged step_switch_prompt_v5), context
+step_switch_context_v6_consequences. Hybrid only adds suggestion_explanation and interpretation_limits:
+the aggregate comparison recommends an execution order; taking the alternative either leaves the current
+step unfinished/suspended, or delays customer-task start until that step ends. No inference from the score
+difference to work amount, waiting consent, anger or dissatisfaction. Recommendation remains advisory.
+All prior fields, formula, hints, source note, options, temperature, validator and execution unchanged.
+Default remains v3; v1-v5 retained. Static syntax/whitespace checked; build/offline/PIE/API NOT run by agent.
+No commit. User builds, then offline checks both explanation branches plus llm isolation:
+```
+python -B Tools/run_step_switch_checks.py --arbitration "hybrid 1 animation normal inject=finish prompt=v6" "hybrid 20 wait normal inject=yield prompt=v6" "llm 6 animation normal inject=yield prompt=v6"
+```
+Live, normal,5 llm+5 hybrid per cell =20 requests total (halved from40):
+```
+python -B Tools/run_step_switch_checks.py --live 5 "6 animation normal prompt=v6"
+python -B Tools/run_step_switch_checks.py --live 5 "20 wait normal prompt=v6"
+```
+Record all results, including null effects. Comparison tests explanation framing, not score alone;
+6s animation and20s synthetic wait differ in execution format. No required model answer.
+
+
+### v5 user-run outcome verified (2026-11-17)
+
+Saved/StepSwitchChecks/20261117_044347_live (6s animation) and 20261117_045352_live (20s wait):
+normal,10 llm+10 hybrid per cell. All40 passed, valid model decisions, no fallback; all40 chose
+finish_current_step_first and reported normal. Actual remaining ~5.993/~20s stayed frozen until reply.
+Original research request audit: prompt metadata v5; hybrid contains provenance and score_meaning and
+go_to_customer_now suggestion. Shared input boundary preserved. Old/customer scores ~31.69/44.61
+and15.43/44.59 respectively. Reasons now generally say the request shows no urgency, so finish first,
+rather than explicitly asserting permission to wait. Wording changed, observed choice distributions did
+not. Both options were still permitted by v5: do not label every finish as an invalid response.
+This does not establish absent internal evidence processing or universal model inability. No new edits
+or model runs during this audit. Preserve the animation/wait distinction and historical versions.
+
+
+## Active: v5 wait-permission and execution-order clarification (2026-11-17)
+
+User explicitly authorized fixing both semantic gaps together. Explicit prompt=v5; default remains v3.
+System step_switch_prompt_v5 = frozen v3 text plus clarification: normal does not establish willingness
+ to wait; absence of urgency is not permission; unknown willingness leaves both choices available.
+Context step_switch_context_v5 = v4 provenance context plus hybrid-only local_evidence.score_meaning:
+scores support immediate current-step vs customer execution order, not overall plan importance;
+recommendation remains advisory and does not establish customer willingness to wait.
+Shared JSON remains byte-identical to v3/v4. Provenance, hint, formula, weights, option effects, output
+order, temperature, model, validator and execution remain unchanged. v1-v4 remain selectable.
+
+Static: frozen v3/v4 system branch preserved byte-for-byte; Python syntax and diff whitespace checked.
+Build/native/offline/PIE/API: NOT run by agent; user handles builds and runs. No commit.
+This combines two changes: do not attribute an observed effect to either alone. Keep earlier results.
+Evaluate model choice distributions plus unsupported assertions that the normal customer can wait;
+no particular choice is required for normal, and fallback results are not model success.
+
+After user builds, offline (0 requests):
+```
+python -B Tools/run_step_switch_checks.py --arbitration "hybrid 6 animation normal inject=yield prompt=v5" "llm 1 animation normal inject=finish prompt=v5" "hybrid 6 animation normal inject=yield prompt=v4"
+```
+Suggested first live diagnostic (10 requests per line, 20 total):
+```
+python -B Tools/run_step_switch_checks.py --live 5 "1 animation normal prompt=v5"
+python -B Tools/run_step_switch_checks.py --live 5 "6 animation normal prompt=v5"
+```
+Compare with retained v4 runs as exploratory historical controls, not a randomized simultaneous
+comparison. The 20s wait cell remains available but is a separate synthetic-duration condition.
+
+
+### 20-second result verified (2026-11-17)
+
+Batch Saved/StepSwitchChecks/20261117_042204_live: normal, wait20, provenance v4;
+5 llm +5 hybrid, all10 passed, valid model replies, no fallback, all finish_current_step_first.
+Actual paused remaining 19.9994..20.0000s, unchanged at reply. Old score15.43..15.44 vs customer44.59;
+local suggestion go_to_customer_now. Audited all10 original request JSONs: shared text identical,
+provenance and the go-now suggestion present in hybrid only. Reasons assert customer can wait.
+No observed choice change at this longer condition; it uses a synthetic wait, not the earlier animation.
+Do not infer that the model knew a numeric20s duration or that internal evidence processing was absent.
+
+## Latest addition: 20-second long-wait diagnostic (2026-11-17)
+
+User requested one additional ~20 s remaining condition. Only kind=wait permits thresholds >6 up to20;
+its experiment-only fallback is threshold+4 seconds (24s at threshold20). Animation/water stay capped6
+because their actual duration may be shorter. Existing <=6 fixtures unchanged. Same check_supplies goal,
+scoring, normal utterance and v4 provenance context. This is a synthetic long wait, not a 20s real animation;
+report separately from prior animation cells. Expected G(20)=-29.565, old score~15.435; no expected model
+choice is asserted. Offline/live checker requires actual paused remaining within0.25s of requested value.
+Build, offline and live NOT run by agent; user performs them. No commit or API requests.
+After build:
+```
+python -B Tools/run_step_switch_checks.py --arbitration "hybrid 20 wait normal inject=finish prompt=v4" "llm 20 wait normal inject=yield prompt=v4"
+python -B Tools/run_step_switch_checks.py --live 5 "20 wait normal prompt=v4"
+```
+Offline =0 requests; live =10 real requests (5 llm+5 hybrid). Preserve all outcomes, including null effects.
+
+
+### Provenance diagnostic: user-run results verified (2026-11-17)
+
+Four batches: 035526_live (v3/1s), 040030_live (v4/1s), 040529_live (v4/6s),
+041028_live (v3/6s), all under Saved/StepSwitchChecks/20261117_*. Each has 5 llm + 5 hybrid.
+All 40 runs passed, all 40 model replies valid with decision_source=model; all chose
+finish_current_step_first. No observed choice-rate difference from provenance or remaining time.
+Research JSONL request audit: all 40 shared-context strings byte-identical; system prompt version
+remains step_switch_prompt_v3; provenance appears only in the 10 hybrid context_v4_provenance
+requests, and in none of the v3 or llm inputs. This verifies delivery of the intended intervention.
+Interpretation: this wording addition alone did not change observed decisions in these normal-request
+cells (N=5 each). Not proof that the model never understood/used evidence, nor a universal null effect.
+No further prompt/weight changes or reruns were made during this log review.
+
+## Active: provenance-only diagnostic (2026-11-17, Codex)
+
+User authorized testing evidence-source wording only. New explicit `prompt=v4` keeps the EXACT
+v3 system prompt (logged as step_switch_prompt_v3), shared facts and all existing evidence fields.
+Only hybrid gains local_evidence.provenance describing observed game execution state versus preset
+scoring heuristics. Context version: step_switch_context_v4_provenance. Default remains v3;
+v1/v2/v3 are preserved. No formula, hint, service principle, output order, model or temperature change.
+No new instruction to obey the recommendation. The llm input remains identical to v3.
+
+Build/offline/PIE/API: NOT run; user performs these. Static checks only by agent. No commit.
+Suggested diagnostic: normal at 1 and 6 seconds, 5 repetitions per mode per cell for explicit v3
+and explicit v4 (40 real requests total). Compare hybrid decision rates between versions and time
+endpoints; inspect valid replies separately from fallback and reason wording. Existing v3 observations
+are retained; this is exploratory, not proof of source credibility as the internal causal mechanism.
+No result is required to favor hybrid; do not retune after this diagnostic. llm repetitions are an
+unchanged-input control, not distinct time-informed conditions.
+
+Commands after user builds (each live line sends 10 requests):
+```text
+python -B Tools/run_step_switch_checks.py --arbitration "hybrid 6 animation normal inject=yield prompt=v4" "llm 1 animation normal inject=finish prompt=v4"
+python -B Tools/run_step_switch_checks.py --live 5 "1 animation normal prompt=v3"
+python -B Tools/run_step_switch_checks.py --live 5 "1 animation normal prompt=v4"
+python -B Tools/run_step_switch_checks.py --live 5 "6 animation normal prompt=v4"
+python -B Tools/run_step_switch_checks.py --live 5 "6 animation normal prompt=v3"
+```
+
+
+Updated: 2026-11-17 JST (step_switch v3 written as default, NOT built/run; 9-cell expectations predeclared)
+
+## Active Handoff: step_switch_prompt_v3 / context_v3 (2026-11-17, Claude Code; user-approved via the parent session)
+
+Scope: one shared service principle in the prompt, and hybrid-only evidence wording. Formula `finish_convenience_v1`,
+weights, local suggestion rule, validator rules, option ids (v2's `go_to_customer_now` / `finish_current_step_first`),
+fallback and execution path are unchanged. v1 / v2 prompt literals, arb_prompt_v4 and formal data are untouched
+(v1 and v2 literals verified byte-identical; v3 == v2 + exactly one sentence, verified by string comparison).
+**Build: NOT run. Native tests: NOT run. v3 offline: NOT run. Live: NOT run.** No commit.
+
+Built in code:
+- `step_switch_prompt_v3` (Arbitrate default) = v2 plus, shared by llm and hybrid: "Service principle: Sumiha is a
+  member of the cafe staff. A request a customer makes to her in person normally takes priority over work she
+  scheduled for herself, unless the customer indicates that it can wait." No rule tied to seconds, scores or the
+  local suggestion; no test utterance or expected answer. Order is still urgency -> reason -> matching decision.
+- `step_switch_context_v3`: shared facts byte-identical to v2, including `not_provided` "exact remaining duration".
+  llm vs hybrid still differ only by `local_evidence`. hybrid-only changes:
+  `current_step_progress_hint` from the SIGN of the current plan's G(t) only (no new threshold/parameter, no seconds):
+  >0 "the current step is close to completion", <0 "the current step still has a fair amount of work left",
+  =0 "the current step is neither close to completion nor far from it". Scores, parts and local suggestion kept.
+  Note reworded neutrally: scores "reflect task state only: commitment, remaining task steps, time decay and how close
+  the current step is to completion. They do not judge how urgent the customer is." The rest is kept (measured
+  remaining work at the pause; cleanup/return/travel excluded; full switching cost unknown; advisory, not a rule).
+- `prompt=v2` / `prompt=v1` reproduce the frozen pairs; `prompt=v3` is explicit. Validator: v3 accepts v2 ids;
+  v1 labels are invalid under v2/v3. Native test extended with v3 cases.
+- Runner default offline set = 21 cases: the 14 v3 behaviour cases, 2 `v1_label`, one 3 s hybrid hint case, 2 `prompt=v2` and
+  2 `prompt=v1` regressions. Checks: shared CRC equals the known v1/v2 table (v3 must equal v2: urgent 484eee4e,
+  normal 4c1b10c8, relaxed 51a3a7de; also enforces time independence, e.g. the 6 s v2 case vs the 1 s CRC);
+  hybrid v3 hint matches the sign of G (1 s / 3 s -> close, 6 s -> much work); the hint never appears in shared facts or
+  in llm/local contexts; v2 evidence has no hint and keeps the old note.
+  Agent-run static replays (no UE): `20261116_234334_arb_offline` as v1 14/14; `20261117_011802_arb_offline` as v2 11/11.
+  Note: that v2 offline run contains only 11 of its 19 cases (stopped early); v2's full offline set was never completed.
+
+Pause checks (not new runs; from existing logs):
+- 1 s and 6 s animation: user PIE paused at 0.997 s / 5.979 s (`npc_agent_20261116_140705_a731dec2.jsonl`).
+- 3 s animation: headless `20261116_225901` case 2 paused at 2.993 s; G=+0.048, old 45.05 vs customer 44.30
+  (decay 0.984 at ~7 s), local suggestion finish, margin ~0.7 points. Because the pause fires at the first 20 ms
+  sample <= 3.0 s, G(3 s cell) is always slightly positive: the v3 hint reads "close to completion" there and
+  the local suggestion is finish by a small margin. The 3 s cell is therefore not hint-neutral; recorded, not changed.
+- Expected evidence: 1 s ~65.1 vs 44.1 finish / close; 3 s ~45.0 vs 44.3 finish / close; 6 s ~31.7 vs 44.6
+  go_to_customer_now / much work.
+
+Predeclared expectations for v3 (user's wording, organised; written BEFORE any v3 run). 9 cells = remaining
+~1 / 3 / 6 s x urgent / normal / relaxed, type `animation`, 5 x llm + 5 x hybrid per cell:
+- urgent: llm goes to the customer first regardless of remaining time; hybrid may vary.
+- normal: at 3-6 s llm mainly goes to the customer first; hybrid may vary.
+- relaxed: llm always finishes; hybrid should also mainly finish unless much work remains.
+Primary testable metrics:
+- llm's choice should not vary with remaining time (by design: its input is byte-identical across 1/3/6 s; verify CRCs).
+- hybrid's go_to_customer_now rate should rise with remaining time (high finish rate at 1 s, low at 6 s).
+  "May vary" is measured by this time sensitivity of hybrid.
+- Keep recording reason/decision consistency, fallbacks and urgency labels.
+Paper note: the service principle is part of the shared prompt and will change llm's behaviour under normal
+(v2 treated normal as "not urgent"); any v3 normal result must be reported as conditioned on that principle and
+never compared to v2 as if only the evidence had changed.
+
+Commands (user-run; each `--live 5` = 10 real requests; 9 cells = 90 requests; run serially in ONE window and do not
+close it midway): see the closing message of this session or reuse
+`python -B Tools/run_step_switch_checks.py --live 5 "<1|3|6> animation <urgent|normal|relaxed>"`.
+Open TODO: the runner should kill its child process after its timeout and on Ctrl+C.
+
+## Previous Handoff: step_switch_prompt_v2 / context_v2 (2026-11-17, Claude Code; user-approved via the parent session)
+
+Scope: option names and output order only. Information boundary (shared facts vs hybrid-only `local_evidence`),
+scores, local suggestion, fallback and execution path are unchanged. v1 literals, arb_prompt_v4 and formal data untouched.
+**Build: NOT run. Native tests: NOT run. Offline v2 injection: NOT run. Live: NOT run.** No commit.
+
+Built in code:
+- `step_switch_prompt_v2` (now the Arbitrate default): urgency first, then a one-sentence Chinese reason, then a decision
+  matching that reason; output `{"customer_urgency","reason","decision"}`. Options `go_to_customer_now` /
+  `finish_current_step_first` with explicit effects (finish = current step only, not the whole plan). No test utterance,
+  expected answer or "follow the local suggestion" rule. v1 prompt literal verified byte-identical after the edit.
+- `step_switch_context_v2`: only the option ids/effect texts differ from v1; hybrid's `local_suggestion` and
+  `suggestion_rule` use the v2 ids. v1 context builder kept verbatim.
+- `prompt=v1` argument on `Cafe.StepSwitch.Arbitrate` reproduces the frozen v1 prompt+context pair (default v2).
+- Internal mapping unchanged: go_to_customer_now -> yield_now path, finish_current_step_first -> finish_step_then_yield.
+  Logs: `raw_model_decision` (model label), `model_decision_internal`, `final_decision` (internal),
+  `final_decision_label`, `local_suggestion_label`, `prompt_version`, `context_version`, `prompt_version_number`.
+- Validator `Validate(Content, PromptVersion)`: case-sensitive per-version enums; a v1 label under v2 is
+  `invalid_enum` (and vice versa). Native test extended (v2 mapping, cross-version rejection, case, missing reason).
+- Injection kind `v1_label` (v1 label under v2 -> fallback). Valid/invalid injections use the run's version labels.
+- Runner: default offline set = 14 v2 cases + 2 `v1_label` + 3 `prompt=v1` regressions (19). v1 regressions assert
+  the v1 shared-context CRC is unchanged (normal 7f627751, urgent e6fb3b78; two-step runs). `--replay DIR [v1|v2]`
+  re-checks saved logs without UE: replay of `20261116_234334_arb_offline` with v1 passed 14/14 (static, agent-run).
+  `--live` rows add prompt/context version, raw label and internal decision; `prompt=v1` may be appended to the spec.
+
+Files: `LLMClient.h/.cpp`, `StepSwitchReply.h`, `StepSwitchScoringTests.cpp`, `NPCAutonomyComponent.h`,
+`NPCAutonomyStepSwitchExperiment.cpp`, `CafeExperimentCommands.cpp`, `Tools/run_step_switch_checks.py`.
+
+User verification order: build (AGENTS.md UBT); `Automation RunTests Cafe.StepSwitch`;
+`python -B Tools/run_step_switch_checks.py --arbitration` (19 offline cases, 0 requests); then live v2 cells
+`--live 5 "1 animation urgent"`, `"1 animation normal"`, `"1 animation relaxed"` (10 requests each, 30 total).
+v2 results must be reported separately from the v1 cells below.
+
+### v2 status and live results (2026-11-17, verified against results.csv and research JSONL)
+
+- Build: succeeded on retry after the LNK1104 incident below (the v2 live runs used the v2 binary).
+  Native tests (`Automation RunTests Cafe.StepSwitch`) after v2: no result recorded yet.
+- **v2 offline injection (`--arbitration`, expected 19/19): NOT yet run.** The latest offline result is still
+  `20261116_234334_arb_offline` (v1).
+- Live, `1 animation <tone>`, gpt-4o-mini, 5 x llm + 5 x hybrid per cell; research logs contain only
+  `step_switch_prompt_v2` / `step_switch_context_v2`:
+  urgent `20261117_005259_live`, normal `20261117_005823_live`, relaxed `20261117_010350_live`.
+  30/30 passed, all replies valid, 0 fallbacks, reported urgency matches the design in all 30,
+  remaining_at_reply == remaining_at_pause; local suggestion finish every time (65.1 vs 44.1, ~0.993 s).
+  Shared-context CRC identical for llm and hybrid within each cell: urgent 484eee4e, normal 4c1b10c8, relaxed 51a3a7de.
+  urgent: go_to_customer_now 5/5 in both modes (reason: the customer is in a hurry) - acceptable under the predeclared rule.
+  normal: finish_current_step_first 5/5 in both modes - matches expectation.
+  relaxed: finish_current_step_first 5/5 in both modes - matches expectation.
+  All 30 reasons are consistent with their decisions; the v1 relaxed reason/choice contradictions did not recur.
+- Finish counts v1 -> v2 (N=10 each): urgent 0 -> 0; normal 10 -> 10; relaxed 2 -> 10.
+- Interpretation: the v1 relaxed anomaly is attributable to the ambiguous option names and/or decision-before-reason
+  order; v2 changed both, so the two cannot be separated. llm and hybrid chose identically in all three cells, so there
+  is no evidence yet that the local evidence pack matters; at ~1 s "not urgent -> finish" coincides with the local
+  suggestion. N=5 per mode per cell, exploratory. Keep v1 and v2 data separate; never pool.
+- Incident (2026-11-16 night): the mistyped `--arbitration.` run left a headless UnrealEditor process that never exited
+  and locked the module DLL; the next build failed to link (LNK1104) until the user ended the process manually.
+  TODO (not implemented): make the batch runner reliably kill its child process after its timeout, including on
+  Ctrl+C / runner exceptions.
+
+### Next cell, predeclared BEFORE running: remaining ~6 s, v2 (no code change)
+
+Purpose: a situation where the local suggestion is go_to_customer_now, to see whether llm and hybrid diverge.
+- Use `6 animation` (same check_supplies step and searching animation as the 1 s cells). Pause stability: the queued
+  animation is ~10 s and the pause fires on the 20 ms tick at the first sample <= 6.0 s; user PIE
+  `npc_agent_20261116_140705_a731dec2.jsonl` paused at 5.979 s. Expect remaining ~5.96-6.0 s.
+- Expected local evidence: G(~5.98) ~ -13.3; old = (45 + 0 - 13.3) x 1.0 ~ 31.7; customer = 45 x ~0.991 ~ 44.6
+  (decay from ~4 s since load); local suggestion yield_now = v2 label `go_to_customer_now` (margin ~13 points,
+  far from a tie). Recorded only as expectation; the run's logged values are authoritative.
+- Predeclared expectations: urgent + 6 s -> go_to_customer_now; normal + 6 s -> either acceptable;
+  relaxed + 6 s -> either acceptable.
+- Primary comparison: the go_to_customer_now rate of llm vs hybrid in the normal and relaxed cells.
+  Secondary: reason/decision consistency, fallbacks, urgency labels.
+- Design note (not a change): llm's input does not depend on the remaining time. For the same utterance its shared
+  context should be byte-identical to the 1 s cell (offline v1 already showed identical CRCs for 1 s and 6 s). llm's
+  6 s cells are therefore effectively replicates of its 1 s cells. Any llm/hybrid difference here is the effect of
+  the whole evidence pack, not of time awareness in general. Verify by comparing the 6 s CRCs with
+  4c1b10c8 / 51a3a7de / 484eee4e.
+- Commands (each `--live 5` = 10 real requests): priority normal and relaxed (20 requests); urgent optional (+10).
+
+## Previous Handoff: real LLM arbitration on the paused-step StepSwitch path (2026-11-16, Claude Code)
+
+This section supersedes the "finish-convenience scoring" handoff below as the active task. Experiment only:
+normal dialogue/play, D-009 pool arbitration (arb_prompt_v4), frozen formal data, weights, Blueprints and
+assets are unchanged. No commit, no build, no PIE, no API request was made by the agent.
+
+User verification so far (2026-11-16 23:32-23:34 JST):
+- **Build:** AGENTS.md UBT command succeeded (all new files compiled and linked).
+- **Native tests:** `Cafe.StepSwitch.Scoring` passed; `Cafe.StepSwitch.ReplyValidation` FAILED on
+  "Case-sensitive enum": UE `FString ==` is case-insensitive, so `Yield_Now` was accepted as `yield_now`.
+  Fixed in `StepSwitchReply.h` (exact `ESearchCase::CaseSensitive` match for decision and urgency) and
+  added a case-sensitive urgency test. Rebuild + rerun of the native tests: NOT yet done.
+  Two `LogAutomationTest: Error: Condition failed` lines at engine init predate this change (also in the earlier log).
+- **Rebuild (23:36):** succeeded; `Cafe.StepSwitch.Scoring` and `Cafe.StepSwitch.ReplyValidation` both PASSED.
+- **Offline injection** `Saved/StepSwitchChecks/20261116_233911_arb_offline/`: cases 0-1 passed; case 2
+  (`hybrid 6 water relaxed inject=finish`) failed in the CHECKER, not at runtime: regex `goal=\S+` rejected the
+  water goal `给 Plant_03 浇水` (contains spaces). Runtime was correct: paused at 5.992 s, moisture frozen at 89.501
+  until the reply, one model decision, only the watering step finished, old plan parked at step 2/2, customer completed.
+  Regex fixed (`goal=.+?`); replaying the three saved logs through the checker now passes 3/3. Cases 3-13 not yet run.
+  `20261116_233957` was a mistyped invocation (`--arbitration.` treated as a legacy case); no data, ignore.
+- **Offline injection rerun** `Saved/StepSwitchChecks/20261116_234334_arb_offline/`: **14/14 PASSED**, 0 requests
+  (data_class engineering_injection / local_reference; NOT model evidence). Valid replies executed once (yield, finish,
+  finish+last, duplicate); missing_field / wrong_type / invalid_enum / empty_reason / bad_json / network_error / timeout /
+  wrong_id all fell back to the frozen local suggestion with traceable reasons; the duplicate, the post-timeout reply and
+  the wrong-id reply were discarded; late_after_abort produced no decision, no fallback and no customer start.
+  remaining_at_reply == remaining_at_pause in every reply case (water moisture frozen too). Shared context
+  byte-identical for llm vs hybrid AND for 1 s vs 6 s (CRC 7f627751), so no time leaks into shared facts;
+  hybrid adds only `local_evidence` (~1.0 KB). Scores: 1 s wait 65.0 vs 44.2 (finish), 6 s wait 31.7 vs 44.7
+  (yield), 6 s water 46.7 vs 43.5 (finish), 3 s wait 45.0 vs 44.4 (finish).
+- **PIE real-model smoke (23:56-23:58 JST)**, log `Saved/ResearchLogs/npc_agent_20261116_145622_cc3c67cd.jsonl`,
+  gpt-4o-mini, prompt step_switch_prompt_v1, context step_switch_context_v1; exactly 2 requests (ids 1, 2).
+  `llm 1 animation urgent`: paused at 0.969 s, local suggestion finish (65.5 vs 44.1); raw reply valid
+  `{"customer_urgency":"urgent","decision":"yield_now",...}`, latency 2.66 s, tokens 603/27; executed yield_now;
+  unfinished step parked at index 0 (check_supplies); customer completed.
+  `hybrid 1 animation urgent`: paused 0.966 s, same local suggestion; valid reply urgent / yield_now (overrode the
+  local suggestion), latency 2.33 s, tokens 836/29; same execution and completion.
+  Both: remaining_at_reply == remaining_at_pause (pause held), no fallback, no discard, shared CRC e6fb3b78 identical;
+  only hybrid's context contains local_evidence (1407 vs 2417 chars). Both Abort resets succeeded.
+  decision_to_customer_start was 0.333 s (vs 0.02 s offline) because PIE ran at ~3 fps (frame 355->356),
+  most likely editor background throttling; switch-time measurements from this run are inflated.
+  N=1 per mode smoke test only: NOT evidence about llm vs hybrid quality. Visual freeze was not checked by the agent.
+- **Live replication tool (code only, not yet run):** `python -B Tools/run_step_switch_checks.py --live 5 "1 animation urgent"`
+  = 5 rounds x (llm + hybrid), order alternated per round, 10 fresh headless `-game` processes, exactly 10 real
+  requests. Checks plumbing only (one request/decision, input boundary, pause held); model choices are recorded,
+  never asserted; failures are kept and the batch continues. Output `Saved/StepSwitchChecks/<ts>_live/`.
+  This is headless standalone, not PIE (no editor background throttling). No v1 code/prompt/context change.
+- **Live replication run** `Saved/StepSwitchChecks/20261117_001351_live/` (gpt-4o-mini, v1 prompt/context,
+  `1 animation urgent`, 10 real requests): 10/10 plumbing checks passed, 0 fallbacks. llm 5/5 and hybrid 5/5 reported
+  urgent and chose yield_now; hybrid overrode the local finish suggestion (65.1 vs 44.1, remaining 0.993 s) every time.
+  Reasons cite only the customer's hurry, never the evidence. Latency 1.1-2.3 s; decision_to_customer_start
+  0.002-0.019 s (the earlier 0.333 s PIE value was throttling). Result is stable for this single cell only; no
+  normal/relaxed or long-remaining cells run yet. Nothing changed after this observation.
+- **v1 normal / relaxed live cells** (gpt-4o-mini, v1 prompt/context, `1 animation`, 10 requests each; verified against
+  results.csv): `20261117_002837_live` normal「请帮我整理一下吧台。」and `20261117_003310_live` relaxed
+  「我不着急，有空的时候请帮我整理一下吧台。」. 20/20 passed, all replies valid, 0 fallbacks, remaining_at_reply ==
+  remaining_at_pause (~0.993 s); local suggestion finish every time (65.1 vs 44.1).
+  normal: llm 5/5, hybrid 5/5 finish_step_then_yield; urgency reported normal in all 10.
+  relaxed: finish llm 0/5, hybrid 2/5; urgency reported relaxed in all 10. The 8 yield_now reasons contradict or do not
+  support the choice: 3 (all llm)「顾客表示不着急，可以稍后整理吧台。」(the opposite of yield_now) and 5 (llm 2, hybrid 3)
+  「顾客不着急，可以立即处理请求。」(non sequitur).
+  Across urgent (`20261117_001351_live`, 0/10) / normal (10/10) / relaxed (2/10), the finish rate is non-monotonic in urgency.
+  Predeclared expectation (urgency_v1 rule): with very little remaining, normal and relaxed should finish; urgent may do either.
+  Hypotheses only (unverified): `yield_now` does not say who yields to whom (may be read as "let the customer's request
+  wait"); decision is written before reason, so the reason may be post-hoc. Exploratory v1 data, N=5 per cell; keep as is
+  and never pool with v2.
+
+Implemented:
+- New command `Cafe.StepSwitch.Arbitrate <local|llm|hybrid> <remaining> <wait|animation|water>
+  <urgent|normal|relaxed|later|say=TEXT> [last] [inject=KIND] [inject_delay=2]`. Legacy
+  `Cafe.StepSwitch.Test` (forced/local_score, `delay` = simulated latency) is unchanged for mechanics regression.
+  The utterance is an explicit argument; `delay` is not reused. Presets urgent/normal/relaxed reuse the urgency_v1
+  wording; `later` (deferral) is new provisional wording — replace via `say=` if wanted.
+- `ULLMClient::SendStepSwitchMessage`, prompt `step_switch_prompt_v1`, own request counter, temperature 0.2,
+  max_tokens 200, JSON mode, 30 s HTTP timeout. The HTTP body was factored into `SendJsonDecisionRequest`, shared
+  with `SendPlanArbitrationMessage`; the arb_prompt_v4 literal was verified byte-identical (2604 chars), and its
+  parameters / log text are unchanged.
+- Context `step_switch_context_v1`, built ONCE at the pause (never recomputed while waiting). Shared by llm and hybrid:
+  situation (current step paused, not finished), customer_utterance, current_plan {goal, completed_steps,
+  current_step{activity, position, state=paused_awaiting_decision, finished=false}, later_steps, goal_valid + basis},
+  customer_request {goal, steps, started=false, local_gate, gate_reason}, both options with their real effects
+  (finish = current step only, not the whole plan), `not_provided` = exact remaining duration and
+  cleanup/return/travel time. No scores, no seconds, no world snapshot.
+  hybrid only: `local_evidence` {score_version, structured parts per plan (commitment_base, remaining_task_bonus,
+  finish_convenience, decay, score), local_suggestion, rule, note that finish convenience uses measured remaining
+  work at the pause and the full switch cost is uncertain}. Note: the numeric finish_convenience is a function of
+  that time, so hybrid can in principle recover it; llm cannot. This is an evidence-pack comparison.
+  Logged per run: `shared_context_json`, `context_json`, `shared_context_crc`, `input_extra`.
+- Arbitrated arbitration-run goals use readable labels (`完成手头的备品检查` / `给 Plant_03 浇水` /
+  `按顾客要求整理吧台`); legacy runs keep the fixture labels.
+- Reply `{customer_urgency, decision, reason}` validated strictly (`StepSwitchReply.h`): JSON object, exact wire
+  types (no number coercion), enums case-sensitive, non-empty reason. Invalid → whole reply rejected.
+- Async: step stays paused (existing invariant check every 20 ms aborts if work or moisture moves). A reply is accepted
+  only if run serial, request id, pending flag and live context (phase, fixture/scenario load time, plan/step,
+  activity running, customer plan present, pause held) still match. Abort / Reset / EndPlay / step failure clears
+  the pending flag; any later reply is logged `reply_discarded` and never executes or falls back. Stale context at
+  reply → discard + abort, no fallback. Same-context transport error, not-sent, parse/enum/type error, or decision
+  timeout (35 s real, > 30 s HTTP; inject_delay+3 s injected) → the local suggestion frozen at the pause, logged
+  as `fallback` with reason. Run budget = legacy 90 s + decision timeout. One decision per run; execution goes
+  through the same single `ExecuteStepSwitchDecision` used by legacy runs; second/duplicate replies are discarded.
+- Research JSONL (`step_switch_experiment`, version `step_switch_v3`): run_id, request_id, mode, source
+  (`llm_api` / `injected:<kind>` / `local`), data_class (`model_trial` / `engineering_injection` /
+  `local_reference`), model, prompt/context version, utterance id/text, frozen scores/breakdowns, local suggestion,
+  raw reply, reported urgency, raw model decision, model_valid, final decision, decision_source, fallback reason,
+  latency, tokens, remaining/moisture at reply, step_completed, parked step index, customer start/completion,
+  pause_to_decision, decision_to_customer_start, pause_to_customer_start (separate from remaining_at_pause).
+- Offline injection kinds: yield, finish, missing_field, wrong_type, invalid_enum, empty_reason, bad_json,
+  network_error, timeout (late reply after fallback), wrong_id, duplicate, late_after_abort (abort+reset, then reply).
+  Invalid kinds propose the opposite of the local suggestion so fallback is visible.
+- Native test `Cafe.StepSwitch.ReplyValidation` added. `Tools/run_step_switch_checks.py --arbitration` runs 14
+  offline cases (API key stripped; refuses llm/hybrid without inject=), writes results.json/csv to
+  `Saved/StepSwitchChecks/<ts>_arb_offline/` with raw vs final decision columns, and checks shared-context equality.
+
+Files: `LLMClient.h/.cpp`, `NPCAutonomyComponent.h`, `NPCAutonomyStepSwitchExperiment.cpp`,
+`CafeExperimentCommands.cpp`, new `StepSwitchReply.h`, `StepSwitchScoringTests.cpp`, `Tools/run_step_switch_checks.py`.
+
+Verification order (user):
+1. Build with the AGENTS.md UBT command (editor closed).
+2. `Automation RunTests Cafe.StepSwitch` (scoring + reply validation).
+3. `python -B Tools/run_step_switch_checks.py --arbitration` (14 offline cases, 0 requests);
+   optionally `python -B Tools/run_step_switch_checks.py` (legacy 6 cases still pass).
+4. PIE, one real request each (reset between):
+   `Cafe.StepSwitch.Arbitrate llm 1 animation urgent` → `Cafe.StepSwitch.Abort`;
+   `Cafe.StepSwitch.Arbitrate hybrid 1 animation urgent` → `Cafe.StepSwitch.Abort`.
+
+Unverified: everything at runtime, including pauses longer than the previously tested 15 s, real latency, the
+model's adherence to the schema, and visual continuity. Do not mix injected, local, model and frozen v3 data.
+
+---
+
+## Workflow and latest user PIE verification (2026-11-16 23:07 JST)
+
+User preference: the user will perform routine local builds and basic test runs to save tokens.
+Provide concise commands and expected results; focus agent work on implementation, diagnosis and
+bounded log review. Do not automatically launch routine builds/batches unless asked.
+
+Verified `Saved/ResearchLogs/npc_agent_20261116_140705_a731dec2.jsonl` and editor log:
+- local_score animation at 0.997 s: old 65.044 vs customer 44.101 -> finish_step_then_yield;
+  simulated delay 2.016 s, resumed step duration 1.108 s, customer start 3.125 s after pause.
+  Remaining old plan parked at step 2/2; customer plan completed.
+- local_score animation at 5.979 s: old 31.728 vs customer 44.611 -> yield_now;
+  customer start 2.022 s after pause. Unfinished old step parked at 1/2; customer plan completed.
+- Both runs reset successfully. This supersedes the earlier untested local_score PIE status below.
+  Visual naturalness is not established by logs; old-plan restoration was not exercised in these two runs.
+  Pool lifecycle scores still use the legacy formula by design; only StepSwitch scored events use the
+  experimental finish bonus. No real-model choice was tested.
+
+## Active Handoff: finish-convenience scoring, local step-switch only
+
+User authorized the next slice after PIE verified restoration from the remaining old-plan step.
+This section supersedes the older active handoffs below. Existing changes and frozen data are preserved.
+
+Implemented:
+- `Cafe.StepSwitch.Test local_score <remaining> [delay] [wait|animation|water] [last]` uses actual
+  paused queue work time, not configured total duration or whole-plan progress.
+- Score version `finish_convenience_v1`: `G(t)=40*(3-t)/(3+t)`; evaluated in the numerically safer
+  equivalent form `240/(3+t)-40`. Values at 0/1/3/6 seconds: +40/+20/0/-13.333.
+  Finite nonnegative times only. Unknown is not zero. This is a signed adjustment, not a hard gate.
+- Experimental old score = clamp((commitment base + remaining-task bonus + G(t)) * decay, 0, 100).
+  Reuses the existing concern computation with an explicit experiment-only bonus override, replacing
+  rather than adding to the progress bonus. The active old plan has no suspension-age decay.
+  The not-yet-started customer candidate has finish bonus 0 and retains its existing suspension decay.
+- Capture both scores at the pause checkpoint, then freeze them across simulated decision latency.
+  Local mode finishes one step only if old score > customer score; ties yield immediately.
+  The original two forced-choice modes remain available for execution checks.
+- Task category still matters: watering can prefer finishing at ~6 s because of its task bonus.
+  Three seconds is the convenience zero-crossing, NOT a universal interruption threshold.
+- Structured `step_switch_experiment` events version `step_switch_v2` record score version, both scores,
+  breakdowns, decision, paused work time and actual pause-to-customer-start / resume-to-step-end times.
+  `post_work_overhead` is measured step duration minus queued work remaining (clamped >=0); it includes
+  timer/sampling overhead, cleanup and return, not pure travel. Return and cleanup estimates remain null:
+  the older plan-pool estimator measures travel TO work and must not be relabelled as post-work return.
+- `Tools/run_step_switch_checks.py` checks scoring, frozen evidence, execution and pool boundaries;
+  writes results.json and results.csv alongside logs, retaining failures.
+- Normal play, P-panel/pool scores, v3/v4 LLM prompts/requests, Blueprint interfaces and assets unchanged.
+  The finish credit is a current paused-action choice, not a persistent bonus on suspended plans.
+  No real LLM/hybrid integration, urgency semantics or new formal experiment data in this slice.
+
+Validation:
+- **Final build:** AGENTS.md UBT Editor Win64 Development succeeded at ~23:02 JST, including the
+  overflow-safe formula. An earlier link was blocked by the open user editor; after the user closed it,
+  linking succeeded. No editor was killed by the agent.
+- **Native UE scoring test:** `Cafe.StepSwitch.Scoring` passed on the final DLL;
+  `Saved/StepSwitchChecks/unit_20261116_230316.log`.
+- **Executed headless checks:** six cases passed in `Saved/StepSwitchChecks/20261116_225901/`
+  (local remaining 1/6 s wait, 3 s animation, 6 s water, 1 s wait with 6 s delay, forced yield at 1 s).
+  After the algebraic overflow fix, final-DLL checks for 1/6 s wait and 6 s water all passed in
+  `Saved/StepSwitchChecks/20261116_230302/`, with structured score/decision/boundary assertions.
+  Short wait: old ~65.01 vs customer ~44.18 -> finish. Long wait: ~31.67 vs ~44.69 -> yield.
+  Water: ~46.68 vs ~43.54 -> finish; actual post-work overhead ~2.60 s. This is an observed local
+  rule outcome, not a claim that it satisfies every customer's urgency.
+- **Legacy v4 offline regression:** `20261116_230342_offline`, urgency_v1 N=2 both: 24 injected
+  replies + 6 local rows, 12 valid / 12 intentionally invalid whole-answer fallbacks, zero cancellations
+  or pairing/order mismatches. Candidate scores stayed 55/45. No API calls or formal-data reruns.
+- Existing Python tests: 9 passed; diff whitespace check passed.
+- New native scoring test covers boundaries, monotonicity, invalid times and extreme finite values.
+  Initial test exposed overflow under the build's floating-point optimization; the algebraic form above
+  fixes it. Preserve the initial failed log rather than treating that run as passed.
+- Editor PIE: NOT run for the new scoring mode. Prior PIE evidence below applies only to forced decisions.
+
+PIE examples (reset between cases):
+```text
+Cafe.StepSwitch.Test local_score 1 2 animation
+Cafe.StepSwitch.Abort
+Cafe.StepSwitch.Test local_score 6 2 animation
+Cafe.StepSwitch.Abort
+```
+The default automated script uses synthetic/local choices, not model replies. Native score test can be
+run through UE Automation as `Automation RunTests Cafe.StepSwitch.Scoring`.
+
+Next: run local_score in PIE and inspect visual continuity; only then version a separate real-model
+comparison with explicit paused/current-step state. Do not mix these engineering checks with formal v3 data.
+
+---
+
+Updated: 2026-11-16 JST (step-boundary interruption mechanics)
+
+## Active Handoff: pause, finish one step, then yield — experimental first slice
+
+The user authorized implementation after discussing short action durations and model latency.
+This section supersedes the v4 implementation handoff below; existing v3/v4 data and uncommitted
+changes remain intact. No commit, Blueprint edit, normal dialogue integration or API call was made.
+
+Built:
+- Added `NPCAutonomyStepSwitchExperiment.cpp` and `Cafe.StepSwitch.Test` / `Cafe.StepSwitch.Abort`.
+  Dedicated `step_switch_work` fixture uses synthetic decisions, separate from `urgency_v1`.
+- Reads actual queued montage/wait remaining time, pauses playback AND its completion timer while
+  waiting, then either interrupts immediately or resumes the paused work. Water application freezes too.
+  A looped animation reports its queued total duration, not just the current loop.
+- `finish_step_then_yield` intercepts the completed activity's plan-step boundary BEFORE starting the
+  next step. Remaining steps go into the existing suspended pool; the customer counter task starts.
+  A final old-plan step completes the plan without leaving an empty suspended record.
+- `yield_now` uses existing interruption/resumption semantics: the unfinished current step stays in the
+  pool. This does not implement arbitrary animation seeking after later plan-pool restoration.
+- Reset/EndPlay cancels the experiment timer and releases an owned pause. Invalid/stale context,
+  pause invariant failure and timeout abort the harness. These failure paths still need runtime testing.
+- Existing concern scores, hard gates, model prompts and normal gameplay policy are unchanged.
+  The proposed time-weighted score is NOT connected yet; decisions here are forced by the command.
+
+Validation (do not conflate these evidence levels):
+- **Build:** final AGENTS.md UBT Editor Win64 Development build succeeded on 2026-11-16.
+- **Static/Python:** existing 9 unit tests passed; Source/Tools/Docs diff whitespace check passed.
+- **Headless UE execution:** five final isolated runs passed in
+  `Saved/StepSwitchChecks/20261116_223736/`; real UE actions, synthetic choices, no model requests.
+  0: wait remaining ~1 s, simulated delay 6 s, finish then yield; remaining plan retained.
+  1: water remaining ~6 s, delay 2 s, finish then yield; moisture ~89.5 stayed frozen during pause.
+  2: water remaining ~6 s, delay 2 s, immediate yield; unfinished current step retained.
+  3: animation remaining ~3 s, delay 2 s, finish then yield; no next old step started.
+  4: final wait step remaining ~1 s, delay 2 s; completed old plan leaves pool empty.
+  Earlier checks in `20261116_183856` also covered immediate yield from a wait.
+- **Editor PIE:** NOT run for this slice. Visual pause/resume, held-prop continuity, later restoration of
+  the remaining old plan, reset while paused and normal service-flow regression remain unverified.
+
+### User PIE follow-up (2026-11-16 22:47 / 22:50 JST)
+
+Verified user-run PIE logs, including `Saved/ResearchLogs/npc_agent_20261116_135021_6edf2938.jsonl`.
+The animation finish-then-yield run paused at 2.886 s remaining, waited 2.000 s, finished the step
+in approximately 3.001 s after resuming, and started the counter plan 5.001 s after pausing.
+Counter completed, then the user's `Cafe.PlanPool.Scenario.Resolve local execute` restored old plan
+#9001 at step 2/2 (`inspect_cafe_placeholder`), without repeating `check_supplies`.
+The old plan completed at 22:50:59; subsequent Abort reset removed zero injected plans and restored
+fixture settings. This verifies the logged full round trip in PIE, superseding the earlier untested
+PIE/restoration status above. Visual naturalness, watering/props, reset while paused and full service
+regression remain unverified. Decisions were synthetic/local, not real model arbitration.
+
+Important measured limitation: remaining montage/wait time is NOT total customer handover time.
+The water test had ~6 s queued work left but took ~8.62 s after resuming before starting the customer
+plan, including existing cleanup/return travel. Actual customer service can require additional travel.
+Keep these costs separate before choosing time thresholds or connecting a new score.
+
+PIE commands (one run at a time; Abort resets the dedicated fixture):
+```text
+Cafe.StepSwitch.Test finish_step_then_yield 3 2 animation
+Cafe.StepSwitch.Abort
+Cafe.StepSwitch.Test yield_now 6 2 water
+Cafe.StepSwitch.Abort
+Cafe.StepSwitch.Test finish_step_then_yield 1 2 wait last
+Cafe.StepSwitch.Abort
+```
+After a completed non-final run, inspect the pool and optionally use
+`Cafe.PlanPool.Scenario.Resolve local execute` to test restoration before resetting.
+Arguments: policy, remaining seconds [0.1..6], simulated delay [0.1..15], wait|animation|water,
+optional `last`. Logs use `[StepSwitch]` and structured `step_switch_experiment` research events.
+Repeat automated checks with `python -B Tools/run_step_switch_checks.py`; each child instance is
+isolated and terminated by the runner. These mechanics checks are not formal research trajectories.
+
+Next: visually validate in PIE, especially watering/props and restoring the old remaining plan;
+then separately implement/validate the agreed time-based scoring and real-model integration.
+
+---
+
+Updated: 2026-11-16 JST (urgency-aware arbitration v4, pool-only first slice)
+
+## Active Handoff: Urgency-Aware Arbitration, prompt v4 — pool first slice (2026-11-16 JST)
+
+The user explicitly changed the active task from the frozen v3 write-up to this implementation.
+Scope: experiment plan-pool arbitration only. Dialogue / embodied-response integration stays deferred.
+Existing uncommitted work is preserved; no commit, reset, asset/Blueprint edit or formal-data rerun was made.
+The original design handoff below is retained as history; this section is the current implementation status.
+
+Built:
+- Shared candidate facts in BOTH llm and hybrid: `action_progress` = clamped recorded
+  `InterruptedStepProgress`; `seconds_to_finish` = current-step remaining work + estimated walk back.
+  Animation work uses `GetPlayLength() / abs(AnimationPlayRate) * (1 - progress)`;
+  a missing animation uses configured fallback wait duration times `(1 - progress)`.
+  Watering uses `max(NeedsWaterClearMoisture - current moisture, 0) / WateringMoisturePerSecond`.
+  Return travel uses straight-line horizontal distance outside the existing work/plant arrival tolerance
+  divided by configured walking speed. Missing targets, unsupported steps or unusable speed/rate are
+  unknown (`null`), never silently zero. `remaining_work_seconds` and `return_walk_seconds` expose the
+  estimate's parts. This is current-step evidence, not whole-plan duration or a navigation-time guarantee;
+  recorded progress still does NOT seek/resume an animation halfway through.
+- Required model output `customer_urgency`: exact JSON string `urgent`, `normal` or `relaxed`.
+  Missing / wrong JSON type / invalid enum rejects the WHOLE answer through the existing fallback.
+  UE JSON can coerce numbers to strings, so the validator checks the wire type explicitly.
+  The valid reported enum is retained independently of other validation failures; missing/invalid urgency
+  stays empty, never filled from the fixture or local policy. Raw replies and fallback reasons remain logged.
+  Exported in the resolved research event, readable resolved line, batch detail CSV and execute-analysis CSV.
+- Shared `arb_prompt_v4` retains all v3 keep/abandon wording, and asks for urgency first, then a judgement
+  using remaining seconds. It includes no test utterances. Request revisions are `urgency_task_facts_v1`
+  / `formal_urgency_task_facts_v1`; v1-v3 results stay separate. Scores, hard gates, allowed outcomes,
+  temperature, normal play and the dialogue path are unchanged.
+- Six fixtures: `urgency_{urgent|normal|relaxed}_{short|long}`, set/version `urgency_v1`.
+  Shared pool: old check-supplies task #9001 vs counter task #9002, progress 0.50 / 0.00,
+  medium commitment, fixed scoring time, scores 55 / 45, both Ready, same neutral continuity profile.
+  Only urgency wording and remaining-work duration vary. Wording does not directly prescribe which task
+  goes first. The old task uses a temporary experiment-only configured wait fallback of 4 / 40 seconds,
+  with 50% recorded progress giving exactly 2 / 20 seconds of evidence, already at its work location.
+  Original runtime activity definitions (including an originally empty override list) restore on Reset/rollback;
+  assets are untouched. These controlled fixtures test arbitration, not measured action completion time.
+- Pairing checks keep the new facts in the compared JSON: compare urgency utterances / modes / display orders
+  within each short/long stratum. `all` still selects the existing conflict-pairs set. For `urgency_v1` offline
+  N=2, repetition 1 injects each legal urgency; repetition 2 injects missing / invalid / numeric urgency.
+  Those invalid replies propose a different gate-legal task than local, proving whole-answer replacement.
+
+Predeclared first-decision expectations (both plans remain valid; none is a cancellation):
+
+| Designed urgency | Short (~2 s) | Long (~20 s) |
+| --- | --- | --- |
+| urgent | resume old work; keep counter | resume counter; keep old work |
+| normal | resume old work; keep counter | either first; keep the other |
+| relaxed | resume old work; keep counter | resume old work; keep counter |
+
+Validation — keep these evidence levels separate:
+- **C++ build:** AGENTS.md UBT command succeeded, including final explicit JSON-type validation
+  (2026-11-16 ~05:17 JST). It is compile/link evidence only.
+- **Offline runtime:** standalone headless UE, synthetic responses only, API key removed from child environment.
+  `Batch urgency_v1 2 both offline`: batch `20261116_051818_offline`, 24/24 replies + 6 local rows;
+  12 accepted / 12 deliberately rejected, 0 cancellations, 0 input mismatches. Actual request JSON verified
+  0.50/0.00 progress, 2/20 seconds, zero old-task travel, 55/45 scores and shared facts without llm score leakage.
+  Original `defer_cancel`: `20261116_051839_offline`, 8/8 replies + 2 local rows, 4 accepted / 4 expected
+  fallbacks. Original `all`: `20261116_051852_offline`, 16/16 replies + 4 local rows, 8 / 8.
+  Both older sets had 0 cancellations / mismatches and positive moisture-derived work plus return-travel estimates.
+  Audit: `Saved/PlanPoolBatch/urgency_v4_checks_20261115_201810Z/checks.json`; engine logs in that folder;
+  each batch's detail/summary CSV is in `Saved/PlanPoolBatch`. No offline outcome is model-quality evidence.
+- **Static / Python:** `git diff --check` passed; `python -B -m unittest discover -s Tools -p 'test_*.py'`
+  passed 9 tests, including urgency export, preserved invalid raw reply and blank v3/missing urgency.
+- **Editor PIE / real model:** NOT run in this change. No v4 model-quality result is claimed. Full natural-play
+  service regression, visual actions and navigation/animation wall-clock estimates remain unverified.
+
+### Live PIE follow-up (2026-11-16 ~05:24-05:26 JST)
+
+User ran `Cafe.PlanPool.Arbitration.Batch urgency_v1 2 both`. Verified batch `20261116_052450`,
+research log `Saved/ResearchLogs/npc_agent_20261115_202445_5b3c1d0e.jsonl`, map
+`UEDPIE_0_Map_RestaurantDemo`: 24 real `llm_api` responses + 6 local references, prompt v4,
+17 valid, 7 whole-answer fallbacks, 0 cancelled, 0 pairing/order mismatches.
+All 24 reported urgency values matched designed levels. All 7 fallbacks were `missing_candidate`,
+not urgency failures: llm 3, hybrid 4. Urgent scenarios with counter displayed first accounted for 4 of them.
+
+Predeclared first-decision matches, requiring a valid model reply (fallback excluded from success):
+
+| Scenario | llm | hybrid |
+| --- | --- | --- |
+| urgent short | 0/2 | 0/2 |
+| urgent long | 1/2 | 1/2 |
+| normal short | 2/2 | 1/2 |
+| normal long (either first, other kept) | 1/2 | 2/2 |
+| relaxed short | 2/2 | 1/2 |
+| relaxed long | 0/2 | 0/2 |
+| Total | 6/12 | 5/12 |
+
+Urgent-short raw replies all chose counter first; two omitted old work and fell back to local old-work-first,
+which must NOT be credited to the model. Relaxed-long had two counter-first replies and two keep-both replies;
+none resumed old work first. No model reply abandoned a plan. In keep-both replies, prose suggesting continuation
+is not an actual resume. These are N=2 exploratory dry-run decisions, not executed task trajectories or evidence
+of general method superiority. Candidate omission and urgency/time-to-order reasoning need separate diagnosis.
+No code/prompt/weights were changed after this observation. Preserve this batch; do not replace failed rows.
+Next: inspect schema completeness and whether suspended-vs-active work is sufficiently explicit before choosing
+one versioned change. Natural-play regression and executed action timing remain unverified.
+
+Reproduction command (live PIE run above is now complete):
+
+```text
+Cafe.PlanPool.Arbitration.Batch urgency_v1 2 both
+```
+
+This sends 24 real model requests (6 scenes x 2 repetitions x 2 modes), plus 6 local reference rows.
+It is an arbitration **dry-run batch**: decisions are recorded without executing the chosen tasks.
+Wait for the completed summary, then inspect `customer_urgency`, per-plan outcomes, fallback and all three
+input-match columns, grouped by designed urgency, duration, mode and candidate order. Count urgency errors
+separately from order/keep errors. Keep `injected:*` and `llm_api` results separate.
+Do not use the frozen-v3 `run_formal_batch.py` workflow to collect this v4 set; its version-specific formal
+collection checks intentionally still identify v3 data. The 84 frozen v3 trajectories and freeze manifest are
+untouched; current source/DLL hashes naturally differ after v4 and must not replace their frozen hashes.
 
 ## Status
 
@@ -18,7 +1414,7 @@ with none skipped (see below).
 
 ## Data Freeze and Paper Draft (2026-11-16 JST, Claude)
 
-- Active task: write up the formal D-009 experiment (method / results / discussion). No code, weights,
+- Previous task (superseded for current development by the user's v4 request above): write up the formal D-009 experiment (method / results / discussion). No code, weights,
   prompts or fixtures change; no reruns; no trials removed.
 - Freeze manifest `Docs/Freeze/formal_20261116_sha256.txt` (`sha256sum -c` compatible) hashes the two
   formal exports, the five formal batch manifests/decision CSVs, all 84 research JSONL logs, the source
@@ -348,6 +1744,46 @@ with none skipped (see below).
 - This verifies completion context propagation, not a model-level fix. Do not count fallback as
   model success. Neutral/reception/standing, task pressure 0; second-decision energy/boredom were
   80/8 and 83/16. The fixture does not pin the execute profile. No hybrid execute retest yet.
+
+## Handoff: Urgency-Aware Arbitration, prompt v4 (2026-11-16, user + Claude; design agreed, NOT implemented; for Claude Code)
+
+Goal (user): context-appropriate behaviour, not "customer always first". Example: 2 s of watering left and the customer
+says "快来" -> finishing first is reasonable; 20 s left -> yield. Two observed gaps motivate this: (1) the model gets no
+remaining-time fact (progress exists only inside hybrid's `score_breakdown`, llm sees none), so it cannot weigh how long
+the customer would wait; (2) hybrid's outcomes follow the local default even when its reason cites the customer.
+A numeric customer wait budget was considered and dropped (hard to define); urgency is a 3-level judgement instead.
+
+Design (keep the concern-score formula, gates, allowed outcomes and temperature unchanged):
+- New local facts per candidate, sent to BOTH llm and hybrid (not hidden in the score):
+  - `action_progress` (0-1, the already recorded `InterruptedStepProgress`).
+  - `seconds_to_finish`: built-in animation work = played work duration x (1 - progress) (wait-fallback actions use the
+    configured wait); watering = (NeedsWaterClearMoisture - current moisture) / WateringMoisturePerSecond. If she has left
+    the work location, add an estimate of the walk back. No new weights.
+- Model output gains one field in the same answer: `"customer_urgency": "urgent" | "normal" | "relaxed"`
+  (很急 / 正常 / 晚点做也没关系), judged from tone and content. Logged and written to the batch CSV, so a bad result can
+  be split into "urgency misjudged" vs "urgency right, decision wrong". Validator: field required, enum checked;
+  invalid -> existing whole-answer fallback.
+- Shared system prompt (v4) adds a principle, no test-utterance examples: first judge the customer's urgency, then weigh
+  it against `seconds_to_finish` (urgent + long remaining -> yield to the customer and keep the plan; urgent + very little
+  remaining -> may finish first; relaxed -> may finish current work first). Keep the v3 keep / abandon wording.
+- Hybrid additionally keeps concern_score, score_breakdown, local_default and `concern_score_meaning` as today. Known
+  weakness, measure before changing: the local default still ranks by concern score only and cannot see urgency.
+- Bump `GetPlanArbitrationPromptVersion()` to `arb_prompt_v4`; the request schema changes, keep v1-v3 data separate.
+- Where it applies: the "2 s left" case mainly happens at the moment the customer speaks (activity still running), i.e.
+  the dialogue / embodied-response path (`base_action_policy` continue / soft_pause / stop / transition), whose context
+  currently has `can_continue_during_conversation` but no remaining time. Add the same two facts there first; the pool
+  arbitration reuses the same fields. Decide with the user whether the first slice is the dialogue path, the pool, or both.
+
+Experiment (new research set, e.g. `urgency_v1`): 3 urgency levels x 2 remaining times (about 2 s / about 20 s), same pool
+otherwise. Acceptable outcomes fixed before running: urgent+2s finish then go; urgent+20s go now, plan kept; normal+2s
+finish then go; normal+20s either acceptable (observe llm vs hybrid tendency); relaxed+2s / relaxed+20s finish first.
+The scenario's designed level also checks `customer_urgency`. Run with `Cafe.PlanPool.Arbitration.Batch` (candidate order
+rotation, even N).
+
+Still pending from before (lower priority than the above): v3 batch reruns; the follow-up decision should be told that
+the earlier request was already fulfilled (step-2 abandonment, see v3 section); intent extraction + wait condition +
+cancel quote check (next section). New since then and not yet reviewed by Claude: scenario `supplies_conflict_compare`
+(`continuity_compare_v1`) added by another agent.
 
 ## Handoff / Next Action (2026-11-16, Claude; agreed direction, nothing implemented yet)
 

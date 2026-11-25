@@ -6,6 +6,7 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "LLMDialogueWidgetBase.h"
+#include "CafePanelSubsystem.h"
 
 UNPCDialogueUIControllerComponent::UNPCDialogueUIControllerComponent()
 {
@@ -292,6 +293,11 @@ void UNPCDialogueUIControllerComponent::ClearSubtitleHideTimer()
 
 void UNPCDialogueUIControllerComponent::ApplyGameAndUIInputMode()
 {
+	if (GetWorld())
+	{
+		const UCafePanelSubsystem* Panels = GetWorld()->GetSubsystem<UCafePanelSubsystem>();
+		if (Panels && Panels->IsPauseMenuOpen()) { return; }
+	}
 	if (!CachedPlayerController)
 	{
 		return;
@@ -313,6 +319,11 @@ void UNPCDialogueUIControllerComponent::ApplyGameAndUIInputMode()
 
 void UNPCDialogueUIControllerComponent::ApplyGameOnlyInputMode()
 {
+	if (GetWorld())
+	{
+		const UCafePanelSubsystem* Panels = GetWorld()->GetSubsystem<UCafePanelSubsystem>();
+		if (Panels && Panels->IsPauseMenuOpen()) { return; }
+	}
 	if (!CachedPlayerController)
 	{
 		return;
@@ -335,6 +346,11 @@ void UNPCDialogueUIControllerComponent::SubmitPlayerMessage(const FString& Messa
 
 void UNPCDialogueUIControllerComponent::HandleWidgetSendMessageRequested(const FString& Message)
 {
+	if (GetWorld())
+	{
+		const UCafePanelSubsystem* Panels = GetWorld()->GetSubsystem<UCafePanelSubsystem>();
+		if (Panels && Panels->IsPauseMenuOpen()) { return; }
+	}
 	const FString TrimmedMessage = Message.TrimStartAndEnd();
 	if (TrimmedMessage.IsEmpty())
 	{

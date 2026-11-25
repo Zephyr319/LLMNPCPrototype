@@ -117,7 +117,7 @@ struct FNPCAutonomyPlan
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NPC Autonomy")
 	int32 CurrentStepIndex = 0;
 
-	// Snapshot from the last interruption of this step. Scoring only; never seeks an animation.
+	// Recorded at the last interruption: scoring and research time estimates only; never seeks an animation.
 	float InterruptedStepProgress = 0.0f;
 	float InterruptedWaterStartMoisture = -1.0f;
 
