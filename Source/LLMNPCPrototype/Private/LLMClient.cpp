@@ -1,4 +1,5 @@
 #include "LLMClient.h"
+#include "SwitchJudgment.h"
 #include "CafeMenuAsync.h"
 
 #include "HttpModule.h"
@@ -25,6 +26,7 @@
 #include "NPCResearchLoggerComponent.h"
 #include "NPCFaceTargetComponent.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/ScopeExit.h"
 
 FOnInteractiveLLMRequestStartedNative ULLMClient::OnAnyInteractiveRequestStarted;
 FOnInteractionMemoryExtractedNative ULLMClient::OnInteractionMemoryExtracted;
@@ -35,6 +37,8 @@ TWeakObjectPtr<ULLMClient> ULLMClient::MostRecentInteractiveClient;
 
 namespace
 {
+    // Fixed line for a locally deferred customer action (D-012); no extra LLM call.
+    const TCHAR* const CustomerDeferralLine = TEXT("少々お待ちください。こちらを済ませたら、すぐに参ります。");
     int32 GServiceSpeechDispatchDepth = 0;
     // Several LLM clients can share one voice component. Only its latest speaker owns completion.
     TMap<TWeakObjectPtr<UVoicevoxTTSClient>, TWeakObjectPtr<ULLMClient>> GVoicevoxSpeechOwners;
@@ -1237,6 +1241,10 @@ void ULLMClient::SendDeepSeekMessage(const FString& UserMessage)
 	}
 	UE_LOG(LogTemp, Warning, TEXT("[LLMClient] Clearing service speech before user request."));
     CancelDeferredStrategyAction(true);
+    if (UNPCAutonomyComponent* DeferralAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent())
+    {
+        DeferralAutonomy->CancelDeferredCustomerAction(TEXT("new_player_request"));
+    }
     ClearQueuedSpeech();
     InterruptCurrentVoicevoxSpeech();
 
@@ -1341,6 +1349,10 @@ void ULLMClient::SendStrategyMessage(const FString& UserMessage)
 	}
 	UE_LOG(LogTemp, Warning, TEXT("[LLMClient] Clearing service speech before user request."));
     CancelDeferredStrategyAction(true);
+    if (UNPCAutonomyComponent* DeferralAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent())
+    {
+        DeferralAutonomy->CancelDeferredCustomerAction(TEXT("new_player_request"));
+    }
     ClearQueuedSpeech();
     InterruptCurrentVoicevoxSpeech();
     LastStrategyUserMessage = UserMessage;
@@ -1451,7 +1463,7 @@ void ULLMClient::SendStrategyMessage(const FString& UserMessage)
             "- actions may be used without speech.\n"
             "- If no speech is needed, set \"reply\" to \"\".\n"
             "- If no action is needed, use an empty actions array.\n"
-			"- Use only these action types: greet, explain, recommend, place_order, clean_table, continue_dining, sit_opposite_player, end_seated_conversation, accept_seat_invitation, decline_seat_invitation, guide_to_table, guide_player_to_table, guide_player_to_scene_tag, stop_guide_player, counter_then_return, table_route, action_sequence, move_near_player, follow_player, stop_follow_player, none.\n"
+			"- Use only these action types: greet, explain, recommend, place_order, clean_table, continue_dining, sit_opposite_player, end_seated_conversation, accept_seat_invitation, decline_seat_invitation, guide_to_table, guide_player_to_table, guide_player_to_scene_tag, stop_guide_player, counter_then_return, table_route, action_sequence, move_near_player, follow_player, stop_follow_player, request_task, none.\n"
             "- Do not invent unsupported action types.\n"
             "- For greeting or self-introduction, use greet with timing immediate or before_speech.\n"
             "- For explaining the menu, use explain with timing before_speech or during_speech.\n"
@@ -1532,6 +1544,10 @@ void ULLMClient::SendStrategyMessage(const FString& UserMessage)
 			"- Do not merely promise to clean the table. The reply and the clean_table action must both be present.\n"
 			"- Use decision act_and_speak and action {\"type\":\"clean_table\",\"timing\":\"immediate\",\"item\":\"current_table\",\"quantity\":0}.\n"
 			"- Do not use clean_table for general discussion about cleaning or before an order has been served.\n"
+			"Customer-requested tasks (request_task):\n"
+			"- When the customer explicitly asks Sumiha to water the plants (for example \u6C34\u3084\u308A\u3057\u3066, \u6D47\u6C34, water the plants), check plants_needing_water in the context. If it lists at least one plant, use decision act_and_speak, accept politely, and output exactly one {\"type\":\"request_task\",\"timing\":\"after_speech\",\"item\":\"water_plant\",\"quantity\":0}. If it is empty, kindly explain that the plants do not need water right now and output no action.\n"
+			"- When the customer explicitly asks Sumiha to tidy or clean the tables or the area and no meal of theirs is in State served, use decision act_and_speak and output exactly one {\"type\":\"request_task\",\"timing\":\"after_speech\",\"item\":\"tidy_area\",\"quantity\":0}. In State served for the customer's own table, keep using clean_table as described above.\n"
+			"- Do not refuse these two requests merely because they are not part of the dining service flow, and do not promise them without outputting request_task.\n"
 			"- State: served. User: \u6211\u5403\u9971\u4E86\uFF0C\u6765\u6536\u62FE\u4E00\u4E0B\u684C\u5B50. Expected decision: act_and_speak. Expected reply: \u304B\u3057\u3053\u307E\u308A\u307E\u3057\u305F\u3002\u3059\u3050\u306B\u304A\u4E0B\u3052\u3044\u305F\u3057\u307E\u3059\u3002 Expected actions: [{\"type\":\"clean_table\",\"timing\":\"immediate\",\"item\":\"current_table\",\"quantity\":0}].\n"
 			"\n"
 			"Post-meal conversation rules:\n"
@@ -1607,7 +1623,7 @@ void ULLMClient::SendStrategyMessage(const FString& UserMessage)
 			"  \"embodied_response\": {\"enabled\":false,\"reaction_style\":\"neutral\",\"base_action_policy\":\"stop\",\"face\":\"neutral\",\"gaze\":\"none\",\"left_hand\":\"keep_current\",\"right_hand\":\"keep_current\",\"voice\":\"normal\",\"prop\":\"keep_current\",\"display_note\":\"\",\"resume_after_reply\":false,\"player_released_npc\":false,\"reason\":\"short Japanese reason\"},\n"
             "  \"reply\": \"Japanese reply, or empty string when no speech is needed\",\n"
             "  \"actions\": [\n"
-			"    {\"type\":\"greet|explain|recommend|place_order|clean_table|continue_dining|sit_opposite_player|end_seated_conversation|accept_seat_invitation|decline_seat_invitation|guide_to_table|guide_player_to_table|guide_player_to_scene_tag|stop_guide_player|counter_then_return|table_route|action_sequence|move_near_player|follow_player|stop_follow_player|none\",\"timing\":\"immediate|before_speech|during_speech|after_speech\",\"item\":\"none, player, menu item, current_table, table hint, table ID, scene tag, comma-separated table route, or JSON string steps for action_sequence\",\"return_table_id\":\"Table_01 or current_table when type is counter_then_return\",\"quantity\":0}\n"
+			"    {\"type\":\"greet|explain|recommend|place_order|clean_table|continue_dining|sit_opposite_player|end_seated_conversation|accept_seat_invitation|decline_seat_invitation|guide_to_table|guide_player_to_table|guide_player_to_scene_tag|stop_guide_player|counter_then_return|table_route|action_sequence|move_near_player|follow_player|stop_follow_player|request_task|none\",\"timing\":\"immediate|before_speech|during_speech|after_speech\",\"item\":\"none, player, menu item, current_table, table hint, table ID, scene tag, comma-separated table route, or JSON string steps for action_sequence\",\"return_table_id\":\"Table_01 or current_table when type is counter_then_return\",\"quantity\":0}\n"
             "  ]\n"
             "}\n"
             "\n"
@@ -1623,6 +1639,19 @@ void ULLMClient::SendStrategyMessage(const FString& UserMessage)
     TSharedPtr<FJsonObject> UserMsg = MakeShared<FJsonObject>();
     UserMsg->SetStringField(TEXT("role"), TEXT("user"));
     UserMsg->SetStringField(TEXT("content"), StrategyUserContent);
+    // D-015: the switching judgment rides on this request. Empty unless Cafe.JudgmentMode is A-E and a step is running.
+    if (UNPCAutonomyComponent* JudgmentAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent())
+    {
+        const FString JudgmentPrompt = JudgmentAutonomy->BeginSwitchJudgment(UserMessage);
+        if (!JudgmentPrompt.IsEmpty())
+        {
+            TSharedPtr<FJsonObject> JudgmentMessage = MakeShared<FJsonObject>();
+            JudgmentMessage->SetStringField(TEXT("role"), TEXT("system"));
+            JudgmentMessage->SetStringField(TEXT("content"), JudgmentPrompt);
+            Messages.Add(MakeShared<FJsonValueObject>(JudgmentMessage));
+            RootObject->SetNumberField(TEXT("max_tokens"), 850);
+        }
+    }
     Messages.Add(MakeShared<FJsonValueObject>(UserMsg));
 
     RootObject->SetArrayField(TEXT("messages"), Messages);
@@ -2162,6 +2191,15 @@ void ULLMClient::OnStrategyResponseReceived(
     }
 
 	bInteractiveRequestPending = false;
+	ON_SCOPE_EXIT
+	{
+		// Failed or unusable replies must not leave the current step frozen. No effect once the judgment is resolved.
+		if (UNPCAutonomyComponent* JudgmentAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+			JudgmentAutonomy && JudgmentAutonomy->IsSwitchJudgmentPending())
+		{
+			JudgmentAutonomy->AbandonSwitchJudgment(TEXT("request_failed"));
+		}
+	};
 
     if (!bWasSuccessful || !Response.IsValid())
     {
@@ -2278,6 +2316,42 @@ void ULLMClient::OnStrategyResponseReceived(
                 EmbodiedResponse.bPlayerReleasedNPC = true;
             }
         }
+    }
+    if (UNPCAutonomyComponent* JudgmentAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent())
+    {
+        // D-015: settle the judgment first; the body policy and the customer action below both use it in this frame.
+        FString JudgmentJson;
+        const TSharedPtr<FJsonObject>* JudgmentObject = nullptr;
+        if (StrategyRoot->TryGetObjectField(TEXT("switch_judgment"), JudgmentObject) && JudgmentObject && JudgmentObject->IsValid())
+        {
+            const TSharedRef<TJsonWriter<>> JudgmentWriter = TJsonWriterFactory<>::Create(&JudgmentJson);
+            FJsonSerializer::Serialize(JudgmentObject->ToSharedRef(), JudgmentWriter);
+        }
+        bool bReplyHasAction = false;
+        const TArray<TSharedPtr<FJsonValue>>* JudgmentActions = nullptr;
+        if (StrategyRoot->TryGetArrayField(TEXT("actions"), JudgmentActions) && JudgmentActions)
+        {
+            for (const TSharedPtr<FJsonValue>& Value : *JudgmentActions)
+            {
+                const TSharedPtr<FJsonObject> Action = Value.IsValid() ? Value->AsObject() : nullptr;
+                const FString Type = GetStringFieldOrDefault(Action, TEXT("type"), TEXT("none"));
+                bReplyHasAction |= !Type.IsEmpty() && !Type.Equals(TEXT("none"), ESearchCase::IgnoreCase);
+            }
+        }
+        if (!bReplyHasAction && SwitchJudgment::IsDirectTidyRequest(LastStrategyUserMessage))
+        {
+            // The model sometimes accepts a tidy request in words but outputs no action; she would then never do it.
+            const TSharedRef<FJsonObject> TidyAction = MakeShared<FJsonObject>();
+            TidyAction->SetStringField(TEXT("type"), TEXT("request_task"));
+            TidyAction->SetStringField(TEXT("timing"), TEXT("after_speech"));
+            TidyAction->SetStringField(TEXT("item"), TEXT("tidy_area"));
+            TidyAction->SetNumberField(TEXT("quantity"), 0);
+            StrategyRoot->SetArrayField(TEXT("actions"), { MakeShared<FJsonValueObject>(TidyAction) });
+            bReplyHasAction = true;
+            UNPCResearchLoggerComponent::RecordGlobalEvent(TEXT("player_task_missed_by_model"), TEXT("{\"added_locally\":\"tidy_area\"}"));
+            UE_LOG(LogTemp, Warning, TEXT("[PlayerTask] tidy request had no action in the reply; added request_task tidy_area locally."));
+        }
+        JudgmentAutonomy->ResolveSwitchJudgment(JudgmentJson, bReplyHasAction);
     }
     OnNPCEmbodiedResponseRequested.Broadcast(EmbodiedResponse);
     UE_LOG(
@@ -2609,14 +2683,29 @@ void ULLMClient::OnStrategyResponseReceived(
 
     const bool bStrategyReplyHasSpeech = !Reply.TrimStartAndEnd().IsEmpty();
 
+    // D-012: in normal play the autonomy component may hold the customer's action until her current work step
+    // ends (step-switch local score). The decision is local; the LLM reply itself is unchanged.
+    bool bCustomerActionHeld = false;
+    FString PostReplyLine; // D-013: e.g. why a requested task could not start.
+    auto TryHoldCustomerAction = [&bCustomerActionHeld](const FString& Type, const FString& Timing, const FString& Item, int32 Quantity)
+    {
+        UNPCAutonomyComponent* DeferralAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+        bCustomerActionHeld = DeferralAutonomy
+            && DeferralAutonomy->TryDeferCustomerActionUntilStepBoundary(Type, Timing, Item, Quantity);
+        return bCustomerActionHeld;
+    };
+
     if (ParsedActions.Num() > 1)
     {
         const FString SequenceJson = BuildActionSequenceJson(ParsedActions);
         ActionName = TEXT("action_sequence");
         ActionItem = SequenceJson;
         ActionQuantity = 0;
-        UE_LOG(LogTemp, Warning, TEXT("[Strategy] broadcasting action: action_sequence, item=%s"), *SequenceJson);
-        OnNPCActionRequested.Broadcast(TEXT("action_sequence"), TEXT("immediate"), SequenceJson, 0);
+        if (!TryHoldCustomerAction(TEXT("action_sequence"), TEXT("immediate"), SequenceJson, 0))
+        {
+            UE_LOG(LogTemp, Warning, TEXT("[Strategy] broadcasting action: action_sequence, item=%s"), *SequenceJson);
+            OnNPCActionRequested.Broadcast(TEXT("action_sequence"), TEXT("immediate"), SequenceJson, 0);
+        }
     }
     else if (ParsedActions.Num() == 1)
     {
@@ -2629,8 +2718,15 @@ void ULLMClient::OnStrategyResponseReceived(
             ActionItem = CorrectedSequenceJson;
             ActionQuantity = 0;
             UE_LOG(LogTemp, Warning, TEXT("[Strategy] corrected action to action_sequence, item=%s"), *CorrectedSequenceJson);
-            UE_LOG(LogTemp, Warning, TEXT("[Strategy] broadcasting action: action_sequence, item=%s"), *CorrectedSequenceJson);
-            OnNPCActionRequested.Broadcast(TEXT("action_sequence"), TEXT("immediate"), CorrectedSequenceJson, 0);
+            if (!TryHoldCustomerAction(TEXT("action_sequence"), TEXT("immediate"), CorrectedSequenceJson, 0))
+            {
+                UE_LOG(LogTemp, Warning, TEXT("[Strategy] broadcasting action: action_sequence, item=%s"), *CorrectedSequenceJson);
+                OnNPCActionRequested.Broadcast(TEXT("action_sequence"), TEXT("immediate"), CorrectedSequenceJson, 0);
+            }
+        }
+        else if (TryHoldCustomerAction(ParsedAction.ActionType, ParsedAction.Timing, ParsedAction.Item, ParsedAction.Quantity))
+        {
+            // Held until the current work step ends; dispatched by the autonomy component.
         }
         else
         {
@@ -2654,7 +2750,7 @@ void ULLMClient::OnStrategyResponseReceived(
                     UNPCActionQueueComponent::SetSuppressNextOrderConfirmSpeechForStrategyReply(true);
                 }
 
-                OnNPCActionRequested.Broadcast(ParsedAction.ActionType, ParsedAction.Timing, ParsedAction.Item, ParsedAction.Quantity);
+                RouteStrategyAction(ParsedAction.ActionType, ParsedAction.Timing, ParsedAction.Item, ParsedAction.Quantity, PostReplyLine);
 
                 if (bSuppressOrderConfirmSpeech)
                 {
@@ -2740,10 +2836,27 @@ void ULLMClient::OnStrategyResponseReceived(
 			? FString::Printf(TEXT("（%s）%s"), *EmbodiedResponse.DisplayNote, *Reply)
 			: Reply;
 		PlaySpeechAndDisplayInternal(DisplayReply, Reply, false, true);
+		if (bCustomerActionHeld)
+		{
+			// Queued behind the reply, so the customer hears that she will come after this step.
+			SpeakDirectTextQueued(CustomerDeferralLine);
+		}
+		else if (!PostReplyLine.IsEmpty())
+		{
+			SpeakDirectTextQueued(PostReplyLine);
+		}
     }
     else
     {
         UE_LOG(LogTemp, Warning, TEXT("[Strategy] empty reply, skipping speech"));
+		if (bCustomerActionHeld)
+		{
+			SpeakDirectText(CustomerDeferralLine);
+		}
+		else if (!PostReplyLine.IsEmpty())
+		{
+			SpeakDirectText(PostReplyLine);
+		}
 	}
 }
 
@@ -3609,6 +3722,50 @@ void ULLMClient::DispatchDeferredStrategyActionIfReady()
 
     UE_LOG(LogTemp, Warning, TEXT("[LLMClient] Strategy reply finished. Dispatching deferred guide action."));
     UNPCActionQueueComponent::SetSuppressNextGuideStartedSpeechForStrategyReply(true);
+    OnNPCActionRequested.Broadcast(ActionType, Timing, Item, Quantity);
+}
+
+void ULLMClient::DispatchHeldCustomerAction(const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity)
+{
+    UE_LOG(LogTemp, Warning, TEXT("[CustomerDeferral] dispatching held action: %s, item=%s"), *ActionType, *Item);
+    FString Line;
+    RouteStrategyAction(ActionType, Timing, Item, Quantity, Line);
+    if (!Line.IsEmpty())
+    {
+        SpeakDirectTextQueued(Line);
+    }
+}
+
+void ULLMClient::RouteStrategyAction(const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity, FString& OutPostReplyLine)
+{
+    // D-013: request_task is an autonomy plan, not an action-queue command.
+    if (ActionType.TrimStartAndEnd().Equals(TEXT("request_task"), ESearchCase::IgnoreCase))
+    {
+        FString Rejection;
+        UNPCAutonomyComponent* TaskAutonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+        const bool bStarted = TaskAutonomy && TaskAutonomy->RequestPlayerTask(Item, Rejection);
+        UE_LOG(LogTemp, Warning, TEXT("[PlayerTask] request_task item=%s -> %s %s"), *Item, bStarted ? TEXT("accepted") : TEXT("rejected"), *Rejection);
+        if (!bStarted)
+        {
+            OutPostReplyLine = Rejection == TEXT("no_plant_needs_water")
+                ? TEXT("……あ、今はどの植物もお水が足りているようです。")
+                : TEXT("申し訳ありません、今はそちらをお手伝いできないようです。");
+        }
+        return;
+    }
+    // clean_table only works after a served meal. Before that the model sometimes still picks it for "tidy the table";
+    // the queue then rejects it silently and she stands idle after promising. Run the tidy task instead.
+    if (ActionType.TrimStartAndEnd().Equals(TEXT("clean_table"), ESearchCase::IgnoreCase))
+    {
+        const ACafeServiceManagerActor* CleanupService = ACafeServiceManagerActor::FindForWorld(ResolveSpeechWorld());
+        if (CleanupService && CleanupService->CurrentState != ECafeServiceState::Served
+            && !CleanupService->GetServiceSnapshot().bMealCompletionConfirmationPending)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("[PlayerTask] clean_table without a served meal -> request_task tidy_area"));
+            RouteStrategyAction(TEXT("request_task"), Timing, TEXT("tidy_area"), 0, OutPostReplyLine);
+            return;
+        }
+    }
     OnNPCActionRequested.Broadcast(ActionType, Timing, Item, Quantity);
 }
 

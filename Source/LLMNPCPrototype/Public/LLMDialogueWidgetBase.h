@@ -27,6 +27,31 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI")
 	float ResponseWrapTextAt;
 
+	// Place the NPC reply (subtitle) at the bottom centre of the screen, away from the top-left debug log,
+	// and wrap it to the width it is given instead of the fixed ResponseWrapTextAt.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Subtitle")
+	bool bPlaceResponseAtBottom;
+
+	// Fraction of the screen width the subtitle may use (centred).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Subtitle", meta = (ClampMin = "0.2", ClampMax = "1.0"))
+	float SubtitleWidthFraction;
+
+	// Gap between the subtitle's bottom edge and the bottom of the screen (Slate units).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Subtitle", meta = (ClampMin = "0.0"))
+	float SubtitleBottomMargin;
+
+	// Multiplier on the font size set in the Blueprint (applied once, at the bottom layout only).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Subtitle", meta = (ClampMin = "0.5", ClampMax = "3.0"))
+	float SubtitleFontScale;
+
+	// Replace the Blueprint's faint input box look with a dark, opaque, outlined box and white text.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Input")
+	bool bHighContrastInput = true;
+
+	// Minimum font size for typed text in the input box (the Blueprint size is kept if larger).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Dialogue UI|Input", meta = (ClampMin = "8", ClampMax = "64"))
+	int32 InputMinFontSize = 22;
+
 	UFUNCTION(BlueprintCallable, Category = "NPC Dialogue UI")
 	void ShowSubtitleText(const FString& Text);
 
@@ -77,5 +102,9 @@ private:
 	void HandleInputTextCommitted(const FText& Text, ETextCommit::Type CommitMethod);
 
 	void ApplyResponseTextWrapSettings() const;
+	void ApplyResponseTextBottomLayout();
+	void ApplyInputBoxStyle();
+	bool bLoggedResponseLayout = false;
+	float BaseResponseFontSize = 0.0f;
 	void SetInputControlsVisibility(ESlateVisibility InVisibility) const;
 };

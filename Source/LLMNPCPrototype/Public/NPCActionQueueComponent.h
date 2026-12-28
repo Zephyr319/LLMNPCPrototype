@@ -401,6 +401,7 @@ public:
 	// Experiment-only caller; never clears the queue or restarts a montage.
 	float GetWorkSecondsRemaining(bool bIncludeWaterWork = false) const;
 	bool SetWorkPausedForExperiment(bool bPause, bool bIncludeWaterWork = false);
+	bool IsWorkPaused() const { return bQueuedAnimationPaused; }
 
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "NPC Action Queue|Seat")
 	bool IsNPCSeated() const;

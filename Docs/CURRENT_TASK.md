@@ -1,5 +1,366 @@
 # Current Task
 
+## Judgment-mode switch A-E for judgment 1 (2026-12-28, D-015; PIE: B, D, E passed once each; repeated tidying still open)
+
+Reason: after the midterm, professors asked why a local score is needed (Kusumi: let the LLM set the weights; Mano: a
+better LLM may be enough). In normal play the LLM took no part in "when to switch". The research question becomes how
+the LLM and local code should share this decision.
+
+`Cafe.JudgmentMode` (research mode ON, normal play only):
+| Mode | LLM sees | Final decision |
+|---|---|---|
+| demo (default) | - | local score at reply time, step keeps running (unchanged midterm behaviour) |
+| A | dialogue context only | LLM |
+| B | + remaining seconds, later steps, plant moisture | LLM |
+| C | + B + local scores and suggestion | LLM |
+| D | dialogue context only; returns `request_weight` 0-85 | local score with that weight |
+| E | - | local score, fixed weight 45 |
+
+- Default since the first PIE: she keeps working while the reply is generated. B/C see the work expected to be left when the
+  reply arrives (running average of the latency); D/E and the fallback score the work really left at that moment.
+  `Cafe.JudgmentFreeze 1` restores the frozen step for controlled comparisons (visible pause of about 5 s).
+- The judgment is an extra field in the existing reply request: no additional LLM call. Shared rule in A-E: the reply does
+  not say when she starts; the fixed "please wait" line is still added locally.
+- A-E and demo share one formula and one zero point (`Cafe.CustomerDeferral.NeutralSeconds`, 6 s). The old experiments
+  keep their frozen 3 s formula.
+- Invalid or missing judgment -> fixed-weight local result, logged as `local_fallback`. Never repaired.
+- "Dialogue only" still includes the ordinary dialogue context (current activity name, plan goal, thirsty plant IDs),
+  because the reply needs it. It has no remaining time or score.
+- Files: new `SwitchJudgment.h`, `NPCAutonomySwitchJudgment.cpp`, `SwitchJudgmentTests.cpp`; wiring in
+  `NPCAutonomyComponent.*`, `LLMClient.cpp`, `NPCActionQueueComponent.h` (`IsWorkPaused`).
+- Backup of all uncommitted source/docs before this change: `Saved/Backups/pre_judgment_flow_20261228/`.
+- Events: `switch_judgment_started|resolved|applied|abandoned`. Log prefix `[SwitchJudgment]`.
+
+Build: editor target **Succeeded** 2026-12-28 (first try ran out of compiler memory; use `-MaxParallelActions=4`).
+Unit tests (headless editor, no API) 2026-12-28: `Cafe.SwitchJudgment` 1/1 and `Cafe.StepSwitch` 2/2 passed.
+
+First PIE (user, 2026-12-28 21:27, mode B, log `LLMNPCPrototype.log`): "she stands still for a while when asked to clean
+the table while watering". Causes from the log:
+1. The freeze itself: 5.23 s and 5.10 s. Fixed: no freeze by default.
+2. The model chose `clean_table` in WaitingForOrder; the queue rejected it silently, twice, so she stood idle for about 42 s
+   after promising. Fixed: outside Served / meal confirmation, `clean_table` is routed to `request_task tidy_area`.
+3. The new `decision` field clashed with the reply's own top-level `decision` (wrong value there in 2/2). Fixed: the field is
+   now `switch_choice`, prompt `switch_judgment_prompt_v2`. The two v1 utterances must not be mixed with later data.
+Seen but not changed: the model said すぐに in 2/2 replies although told not to; v2 names the word explicitly.
+
+Second PIE (user, 2026-12-28 21:33-21:36, mode B): user reports she no longer gets stuck. Log confirms:
+- Small talk while watering (「いい天気ですね」, 8.55 s left): `Frozen=false`, she kept watering and finished (moisture 95.3). Check 3 passed.
+- The table cleanup in this run came after a served meal, with no judgment started. **The original case (asking to tidy while she
+  waters) does not appear in this log**, so check 1 and the clean_table rerouting are still open.
+- User then reported "tidies normally" (21:38). No play session newer than 21:36 exists in the logs, so this fits the post-meal
+  cleanup; check 1 (request while she is watering) stays open until a log shows it.
+- Small talk returned no `switch_judgment` and was logged `local_fallback`. Relabelled afterwards as `no_request` (label only).
+
+Third PIE (user, 2026-12-28 21:39-21:41, mode B, prompt v2): 「テーブルを片付けてください」 while watering, twice; she tidied 0/2.
+- Both replies accepted or acknowledged the request but had `actions: []` and no `switch_judgment` (2.90 s and 11.87 s left).
+  Likely cause: v2 said "the reply only acknowledges the request"; v1 returned an action in 3/3. Not proven, two samples.
+- Second time she also stopped watering and stood idle about 14 s: the unused `embodied_response` template default `stop` was obeyed.
+- The user's "tidies normally" (21:38) is therefore superseded.
+Fixes: prompt `switch_judgment_prompt_v3` (actions still required; the wording rule covers only `reply`); a clear tidy request without
+an action gets `request_task tidy_area` locally (event `player_task_missed_by_model`; all modes, exclude or report these in data);
+a default `stop` with nothing requested no longer interrupts her in A-E. Watering requests have no such local safety net.
+v1/v2/v3 utterances must not be mixed. Build Succeeded, unit tests 3/3; prompt v3 has not been tried with the real model.
+
+Fourth PIE (user, 2026-12-28 21:47-21:49): mode B set and watering ran, but no player utterance reached the NPC (no dialogue request,
+dialogue UI never toggled), so prompt v3 and the fixes are still untested. The step lasts only about 12 s, which is tight for typing.
+Also seen: watering ended as completed at moisture 93.7 with needsWater=1 (cleared only at 95); not changed.
+
+One-line test (added 2026-12-28, `CafeExperimentCommands.cpp`; built, unit tests 3/3, NOT PIE-tested):
+`Cafe.Demo.Ask <demo|A|B|C|D|E> [seconds left=10] [PlantID=Plant_01] [utterance]` sets the mode, runs `Cafe.Demo.Water <ID> 40` and sends
+the utterance (default 「テーブルを片付けてください」) through the Send-button path when that much watering is left. It logs the exact time left.
+It replaces the manual typing in checks 1-3 below.
+Fifth PIE (user, 2026-12-28 22:01-22:05): the command failed 3/3 ("NPC or dialogue not found"): it looked for the action queue on the
+service manager instead of the maid actor. Fixed. Full build Succeeded and unit tests 3/3 at 22:07; the fixed command is NOT PIE-tested. Because it failed before setting the mode, this whole session ran in `demo`:
+- 「打扫一下桌子」 while watering, after a served meal, 9.24 s left at the reply: local 51.5 vs 60 -> customer now; cleanup 3/3 steps done. The reply
+  took 4.87 s; she did not stand idle.
+- No evidence yet for mode B, prompt v3 or the missed-action safety net.
+
+Sixth PIE (user, 2026-12-28 22:08-22:13, prompt v3, `Cafe.Demo.Ask B|D|E`, 1 run each, before ordering): **checks 1 and 2 passed**.
+Same utterance 「テーブルを片付けてください」, sent with 10.0 s left:
+| Mode | Source | Left at reply | Old vs customer | Latency | Result |
+| B | model_decision (normal) | 5.43 s | 62.0 vs 60 (not shown to the model) | 5.68 s | finish first |
+| D | model_weight 45 (normal) | 4.46 s | 65.9 vs 60 | 5.53 s | finish first |
+| E | local_fixed_weight 45 | 4.80 s | 64.4 vs 60 | 5.18 s | finish first |
+All three: watering finished, waiting line spoken, held action dispatched, tidy plan 2/2 completed; tidying began 13.5-14.6 s after the utterance.
+Every reply contained `request_task tidy_area`; the local safety net was not used, no fallback.
+Limits: one condition, one run each, all three agree, so this shows the mechanism works, not that the modes differ. D returned exactly the
+anchor 45, which makes it identical to E here. B's reason only restated the request and did not mention the remaining time.
+Open problem (3/3): about 9 s after the requested tidying she plans the same tidying again (inspect, tidy, collect_tableware) and
+collect_tableware fails because there is no tableware. `RequestPlayerTask` sets `dining_area_needs_tidy`, which apparently stays set.
+Fix (2026-12-28, built, NOT PIE-tested): only `collect_tableware` clears that tag and the requested tidy plan has no such step, so
+`ClearActivePlan("completed")` now clears it for a customer-requested tidy plan, unless the service state is Served. All modes incl. `demo`.
+Check: after the requested tidying the log shows `dining_area_needs_tidy cleared` and she does not plan the same tidying again.
+Not tested: A, C, urgent/relaxed wording, small talk with v3, `demo` regression of the clean_table reroute.
+
+PIE checks (user; about 1 API request per utterance):
+1. `Cafe.JudgmentMode B`, `Cafe.Demo.Water <ID> 40`; with about 8-10 s left say 「テーブルを片付けてください」. She keeps watering,
+   then the badge shows 判断1（方式 B） and she really goes to tidy; log has `Frozen=false` and `Source=model_decision`.
+2. Same with D: `Source=model_weight` and a weight; with E: `local_fixed_weight`.
+3. In B, only chat (「いい天気ですね」): watering continues during and after the reply.
+4. `Cafe.JudgmentMode demo`: same behaviour as before this change.
+
+Not verified: all runtime behaviour, whether gpt-4o-mini fills the new field reliably.
+
+## High-contrast dialogue input box (2026-12-11, user requested; built, NOT PIE-tested)
+
+Problem: viewers of the demo said the chat input box was too faint to see.
+
+Change (C++ only, `WBP_LLMDialogue.uasset` untouched; `ULLMDialogueWidgetBase::ApplyInputBoxStyle`, called in
+`NativeConstruct`):
+- Input box background: near-black rounded box, 88% opaque, light outline (2 px); outline turns sky blue (3 px) while
+  focused. Text and caret white, padding 14x10, font size at least `InputMinFontSize` (default 22, Blueprint size kept
+  if larger).
+- New properties (category `NPC Dialogue UI|Input`): `bHighContrastInput` (default true; false restores the Blueprint
+  look), `InputMinFontSize`.
+- Log: `[DialogueUI] Input box high-contrast style applied (font N)`.
+
+Build: `LLMNPCPrototypeEditor Win64 Development` **Succeeded** 2026-12-11.
+
+Crash fix (2026-12-11): the first version crashed the editor on Play (EXCEPTION_ACCESS_VIOLATION in Slate prepass,
+right after the style log line). Cause: UE 5.7 `UEditableTextBox::SetWidgetStyle` calls
+`SEditableTextBox::SetStyle(&InStyle)`, which keeps the pointer; our argument was a local, so Slate read freed stack
+memory. Fix: after `SetWidgetStyle(Style)` call `SetWidgetStyle(InputTextBox->GetWidgetStyle())` so Slate points at
+the UMG widget's own `WidgetStyle` member. Rebuilt: **Succeeded**. Not yet re-run in PIE.
+
+PIE checks (user):
+0. Press Play: the editor must not crash when the dialogue widget is created.
+1. Open the dialogue with an NPC: the input box is a dark box with a white outline, readable over bright scenes;
+   the hint 「メッセージを入力（Enter で送信）」 is visible.
+2. Type Japanese text: white, large; outline is blue while typing; Enter still sends and clears the box.
+3. Check the log line above appears once per widget construction.
+4. Optional: also check over Pixel Streaming / the recorded demo resolution.
+
+Not verified: all runtime behaviour, including hint-text contrast (Slate draws the hint dimmer than typed text).
+
+## Wider "finish this step first" window for the demo (2026-12-09, user requested; built, NOT PIE-tested)
+
+Problem: in research mode ON she switched to the customer even with ~3.7-4.3 s of watering left (log 2026-12-09
+11:48/11:49: `Remaining=3.71s Old=55.8 ... Customer=60.0 -> customer now`). Not a bug: D-012 reused the D-010
+finish convenience `G(t)=40*(3-t)/(3+t)`, which is negative above 3 s; with medium commitment old = 60 + G(t) versus
+customer 60, so she only finished first below 3 s, measured when the LLM reply arrives (~6 s after the player spoke).
+
+Change (D-012 amendment in DECISIONS.md):
+- `StepSwitchScoring.h`: new overload `FinishBonus(Seconds, NeutralSeconds)` = `40*(N-t)/(N+t)`; the frozen 3 s
+  version is unchanged (experiments and `StepSwitchScoringTests` still use it).
+- `NPCAutonomyComponent.cpp`: CVar `Cafe.CustomerDeferral.NeutralSeconds` (default **6**, clamped 0.5-60) used only in
+  `ShouldFinishCurrentStepFirst` (normal play). Log line and `customer_deferral_scored` event now include
+  `Neutral` / `neutral_seconds`.
+- Effect with N=6 (medium commitment): finish first when less than 6 s remain at reply time, e.g. 3.71 s -> old 69.4 >
+  60, 4.31 s -> 66.6 > 60, 1 s -> 88.6. Tune live with `Cafe.CustomerDeferral.NeutralSeconds 8` etc.
+- Not changed: experiment scoring (D-010/D-011), prompts, research-mode OFF path, held-action timeout (remaining + 6 s).
+- Slides: slide 10 example (残り1秒 +20 -> 水やり80) uses N=3; with N=6 the 1 s value is +28.6 (水やり 88.6).
+
+Build: `LLMNPCPrototypeEditor Win64 Development` **Succeeded** 2026-12-09 (no UE process running). User test results: none yet.
+
+PIE checks (user):
+1. ON: `Cafe.Demo.Water <ID> 40`; when the badge shows about 10-12 s left, say 「テーブルを片付けてください」.
+   Expect `[CustomerDeferral] scored ... Remaining=<6s Neutral=6.0s ... -> finish step first`, note
+   判断1: このステップを終えてから対応, 「少々お待ちください…」, watering completes, then tidy.
+2. ON, speak right after watering starts (> 6 s left at reply): expect `-> customer now` (still a real judgment).
+3. OFF (F9), same timing as 1: she stops at once (`research mode OFF: customer now`).
+4. Optional: `Cafe.CustomerDeferral.NeutralSeconds 3` reproduces the old behaviour.
+
+Not verified: all runtime behaviour.
+
+## NPC subtitle moved to bottom centre with adaptive wrapping (2026-12-02, user requested; built, NOT PIE-tested)
+
+Problem: the NPC reply text (`ResponseText` in `WBP_LLMDialogue`) sat at the top-left and was covered by
+the on-screen debug log.
+
+Change (C++ only, the `.uasset` is untouched; `ULLMDialogueWidgetBase`):
+- New properties `bPlaceResponseAtBottom` (default true), `SubtitleWidthFraction` (0.7),
+  `SubtitleBottomMargin` (48 Slate units).
+- `NativeConstruct` re-anchors `ResponseText`'s CanvasPanelSlot: horizontally stretched over the centre
+  70% of the screen, bottom-anchored 48 units above the bottom edge, auto-sized height.
+- Wrapping: `AutoWrapText` on and `WrapTextAt = 0` when at the bottom, so lines wrap at the slot width
+  (follows the window size). Text centred, black drop shadow for readability.
+- Font: `SubtitleFontScale` (default 1.3) multiplies the WBP font size once; log
+  `[DialogueUI] Subtitle font size X -> Y` shows the result. User asked for slightly larger text.
+- One-time log `[DialogueUI] WBP slot ...` prints the Blueprint's original anchors/offsets of
+  ResponseText, InputTextBox and SendButton (to check overlap with the input box).
+
+Build: `LLMNPCPrototypeEditor Win64 Development` succeeded 2026-12-02.
+
+PIE checks (user):
+1. Talk to the NPC: the reply appears at the bottom centre, not top-left; the debug log no longer covers it.
+2. A long reply (3+ lines) wraps inside the centre band and grows upward; nothing goes off-screen.
+3. Resize the PIE window / try a narrow window: wrap width follows the window.
+4. Open full dialogue (input box visible): check whether the input box or Send button overlaps the
+   subtitle; if it does, send the `[DialogueUI] WBP slot` log lines.
+5. Pixel Streaming / packaged build: same as 1-2 (not yet checked).
+
+Not verified: all runtime behaviour above.
+
+## Faster plant drying for demos (2026-12-02, user requested; built, NOT PIE-tested)
+
+Goal: let the watering task start soon after play begins (demo of the research-mode switch).
+- `WaterablePlantActor` constructor: `MoistureDecayPerSecond` 0.1 -> **0.15** (1.5x).
+- `BeginPlay` stagger (`bRandomizeInitialMoisture`, still deterministic per PlantID): initial moisture 69..100 ->
+  **35..49** (`49 - Hash % 15`). Header comment updated.
+- No asset overrides: neither property name appears in `BP_WaterablePlant` or the three placed plant actors, so the
+  C++ defaults apply. Experiment fixtures that set moisture explicitly (formal / step-switch / `Cafe.Demo.Water`) are
+  unaffected.
+- Consequence: every plant starts below `NeedsWaterEnterMoisture` (60), i.e. already "needs water"; plants starting
+  below 40 begin at the middle reminder tier and with a higher plant concern score. The NPC may therefore go to water
+  soon after start, possibly overlapping the first reception. `Cafe.Plant.DecayScale` still scales decay at runtime.
+- Static check: `LLMNPCPrototypeEditor Win64 Development` build **Succeeded** 2026-12-02 (no UE process running).
+- User test results: none yet. PIE check: `Cafe.Plant.List` right after start should show moisture 35..49 per plant,
+  falling by about 0.15/s (9 per minute); watering should be chosen soon after start.
+
+## Research-mode ON/OFF demo switch (2026-12-01, D-014; built, NOT PIE-tested)
+
+Goal: live comparison "with / without this study" for presentations. Default for normal play: **ON** (= behaviour
+before this change). Mode is a global CVar, so it survives F10 restart; packaged start in OFF:
+`-ExecCmds="Cafe.ResearchMode 0"`.
+
+### Changes
+- `NPCAutonomyComponent`: CVar `Cafe.ResearchMode` (1/0), `IsResearchModeEnabled/SetResearchModeEnabled`,
+  `IsNormalPlayForResearchMode` (no step-switch / plan-pool experiment, validation or arbitration run).
+  - Judgment 1: `ShouldFinishCurrentStepFirst` (shared by the embodied-policy override and the held-action path of
+    D-012) returns "customer now" in OFF after the eligibility checks; ON is unchanged. `Cafe.CustomerDeferral 0`
+    still disables deferral in both modes.
+  - Judgment 2 ON: `ApplyPlanPoolLocalDecision` unchanged except `MaybeThankPlayerForWatering` after a
+    `target_no_longer_needs_water` abandonment: if the plant's last player watering is later than the plan's
+    suspension time, speaks 「あ、お水をあげてくださったんですね。ありがとうございます。」 (fixed, `SpeakAutonomyLine`).
+  - Judgment 2 OFF: `TryResumeBestSuspendedPlan` -> `TryResumeSuspendedPlanWithoutResearchJudgment`: newest plan,
+    no score / threshold / rival; with `bIgnoreWaterNeedForResume` the gate ignores `target_no_longer_needs_water`,
+    `IsActivityAvailable`/`GetActivityUnavailableReason` skip the water world-state tag and plant scene-target filter,
+    and `ForcedWaterPlantID` binds the recorded plant though it no longer needs water. Watering then plays >= 1 loop
+    (existing clamp). Service blocks, player release, missing/reserved plant still stop it.
+  - Badge data: `GetResearchModeStepStatus` (activity, remaining seconds, plant moisture, pool size),
+    `GetResearchModeRecentNote` (latest judgment, 12 s). Research events: `research_mode_changed`,
+    `customer_deferral_skipped_research_off`, `research_mode_stale_plan_abandoned`, `research_off_resume`.
+  - `RequestPlayerTask(..., bResearchDemo)` + `StartResearchDemoWatering(PlantID)`: one-step watering plan
+    (goal 植物の水やり, trigger `research_demo:water_plant`).
+- `WaterablePlantActor`: `LastPlayerWateringWorldTime` set when player watering adds moisture; console
+  `Cafe.Demo.Water [PlantID] [moisture=40]` (sets plant dry, starts the real plan; `Cafe.Plant.NpcWater` is ambient
+  and cannot be deferred or pooled, so it is unsuitable for this demo).
+- `CafePanelSubsystem`: F9 toggles; top-left Slate badge added as game-viewport content (z 1000, hit-test invisible,
+  painted into the back buffer -> visible in Pixel Streaming): 研究モード: ON / OFF（対照）, one-line description,
+  current step + remaining seconds, latest judgment note (yellow). `CafePauseMenuWidget`: toggle button (useful when a
+  browser swallows F9 in streaming).
+- Not changed: scores, prompts, D-009/D-011 experiment code, LLM client.
+
+### Static checks
+- `LLMNPCPrototypeEditor Win64 Development` build: **Succeeded** 2026-12-01 (also first build that includes the
+  uncommitted D-012/D-013 code; that code is compiled but still not PIE-tested). No UE process was running.
+- `git diff --check` clean; NPCAutonomyComponent.cpp/.h CRLF kept (a `sed -i` turned the .cpp into LF once; restored
+  to CRLF, diff shows only additions + 4 pre-existing deletions).
+- Code-path review for OFF re-watering: gate, availability tag, scene-target filter, binding (`NeedsWater` skip) and
+  the D-012 checks were each found and bypassed only under the OFF flag; no mid-activity availability re-check exists.
+
+### User test results
+- None yet.
+
+### PIE checks (user)
+Prep: `Cafe.Plant.List` for IDs; stand near a plant; optionally `Cafe.Panel.Plan` (P). Badge must show in the corner.
+1. ON + nearly done: `Cafe.Demo.Water <ID> 40`; when the badge shows about 4-5 s left (LLM latency), send
+   `Cafe.Say テーブルを片付けてください` (or type it). Expect note 判断1: このステップを終えてから対応, reply then
+   「少々お待ちください。こちらを済ませたら、すぐに参ります。」, watering completes, then tidy; log
+   `[CustomerDeferral] scored ... finish step first`, `releasing held action ... step_completed`.
+   Too early -> note 判断1: 今すぐ切り替え (correct behaviour, retry later in the step).
+2. OFF (F9) + same timing: note 研究モード OFF: 判断なし → 中断, she stops at once and tidies;
+   log `[CustomerDeferral] research mode OFF: customer now`.
+3. ON + player waters: `Cafe.Demo.Water <ID> 40`, ask to tidy early (> 5 s left) -> badge 保留中: 1; walk to the plant,
+   F, water until moisture >= 95 (bar). When tidy ends: note 判断2 ... 水やり済み, thanks line, no watering; log
+   `[PlanPool] abandoned ... target_no_longer_needs_water`, `[ResearchMode] player watered`.
+4. OFF + player waters: same steps after F9. Expect note 研究モード OFF: 目標を確認せず保留計画を再開, she walks back and
+   waters the full plant once, then idles; log `[ResearchMode] OFF resume ... staleTarget=1`,
+   `[Watering] bound plant=<ID> why=research_off_resume_without_goal_check`.
+5. Streaming: badge visible in the browser; toggle via pause menu if F9 is captured by the browser.
+
+### Not verified
+- All runtime behaviour above; LLM actually choosing `request_task` tidy in reception; deferral timing window with
+  real latency; badge layout at 960x540 stream resolution and overlap with on-screen debug messages; F9 through the
+  browser; packaged build / Arcware upload (cloud still runs the old package).
+
+### Thanks performance for player watering (2026-12-04; built, NOT PIE-tested)
+Request: in research mode ON, when the player already watered the plant, she stops, faces the player, does a
+thanks gesture while saying the line, and only then goes on (before: line spoken while walking to the next task).
+- `ApplyPlanPoolLocalDecision`: if `MaybeThankPlayerForWatering` (now returns bool) started the performance, it
+  returns without resuming another kept plan; those are judged again after the hold.
+- `StartResearchThanksPerformance` (only if research mode ON, normal play, service state Idle / WaitingForOrder /
+  Served, action queue idle, no activity or active plan):
+  1. face: player if within `ResearchThanksFacePlayerMaxDistance` (600 cm) via `EnqueueFacePlayer`, else the actor
+     is turned toward the plant;
+  2. gesture: existing montage `AM_Greet` (`ResearchThanksGestureMontage`, editable) via `Montage_Play`; no new
+     assets. If missing/incompatible, no gesture (log `gesture=none`);
+  3. hold: `EnqueueWait(max(ResearchThanksHoldSeconds=2.5, montage length + 0.3))` in the existing action queue.
+     While the queue runs `CanRunAutonomy()` is false, so no plan / resume / ambient step starts; a customer command
+     that takes over the queue clears it (no stuck state);
+  4. smile morph (`ApplyExpressionMorphs("smile")`) and the same fixed line via `SpeakAutonomyLine`.
+- Busy (service flow, queue running, ...): no forced performance, line only; log `thanks performance skipped (...)`.
+  Choice: speak-only instead of postponing, because a delayed bow minutes later would no longer read as a reply.
+- OFF unchanged (OFF never reaches this branch). Scores, prompts, D-009/D-011 experiment code unchanged
+  (`IsNormalPlayForResearchMode` false there).
+- Build `LLMNPCPrototypeEditor Win64 Development`: **Succeeded** 2026-12-04 (no UE process running). CRLF kept.
+- PIE (user), scenario 3 (ON + player waters): `Cafe.Demo.Water <ID> 40`, ask her to tidy early (badge 保留中: 1),
+  water that plant with F until moisture >= 95, stay within ~6 m of her. When tidy ends expect: she stops, turns to
+  you, plays the greet/bow montage, smiles and says 「あ、お水をあげてくださったんですね。ありがとうございます。」,
+  stays ~2.5 s (or montage length), then idles / continues; no walk-off during the line. Log:
+  `[PlanPool] abandoned ... target_no_longer_needs_water`, `[ResearchMode] player watered <ID>; thanking the player.`,
+  `[ResearchMode] thanks performance started. face=player gesture=AM_Greet ...`,
+  `[ResearchMode] thanks performance hold ended. queue_busy=0`. Far from her: `face=plant`.
+- Not verified: whether `AM_Greet` reads as a thanks bow (it is the greeting montage; its slot may not blend with
+  standing idle), FaceTarget facing persisting after the hold, montage continuing ~1-2 s if a customer interrupts
+  mid-hold, and everything at runtime.
+
+### Open issue: who decides the switching timing in normal play (recorded 2026-12-02, not fixed)
+- Paper framework (user decision, 2026-12-02): the LLM chooses "switch now" vs "finish the current step first",
+  using the scene state plus the local scores / recommendation as reference; local code only filters and verifies.
+- Current normal-play implementation (D-012): the deferral is decided locally by `ShouldFinishCurrentStepFirst` /
+  G(t) scoring when the LLM reply arrives, and the "少々お待ちください…" line is a fixed local line, not LLM output.
+  Only the D-011 step-switch experiment lets the LLM choose the timing.
+- User considers the normal-play logic likely wrong relative to the framework. Paper first; fix later (move the
+  timing choice to the LLM in normal play, keep local verification). Do not change before the user asks.
+- Same gap for choosing which suspended plan to resume: the paper says the LLM chooses (with local scores as
+  reference); normal play uses `ComputePlanPoolLocalDecision` / `ApplyPlanPoolLocalDecision` locally (the LLM only
+  arbitrates in the D-009 experiment).
+- Paper also lists as future work: travel distance is not in the scores (remaining time excludes walking), so
+  avoiding pointless long round trips is a goal/evaluation criterion, not yet implemented.
+
+## Deferral timing fix + customer-requested tasks (2026-11-30, user approved both; source changed, NOT built/tested)
+
+- Evidence (editor log 13:12-13:30 JST, DLL 13:12): zero `[CustomerDeferral]` lines. 04:25:28 UTC she was watering,
+  the LLM embodied policy `stop` interrupted it (`Reason=embodied_response_stop`) before any action reached the
+  deferral check. Watering requests were refused because no interactive action could water ("今は水やりをすることが
+  できません", action none) while the autonomy planner later watered anyway; tidy requests outside State served were
+  blocked by the clean_table rule.
+- Fix A (D-012 amendment): `ShouldFinishCurrentStepFirst` helper (same score); called in
+  `HandleEmbodiedResponseRequested` for a preserved task step -> policy becomes continue when finishing wins.
+- Fix B (D-013): `request_task` action (prompt list + rules), `plants_needing_water` added to the interactive context,
+  `ULLMClient::RouteStrategyAction` routes it to `UNPCAutonomyComponent::RequestPlayerTask` (also for held actions);
+  rejection lines 「……あ、今はどの植物もお水が足りているようです。」/「申し訳ありません、今はそちらをお手伝いできないようです。」.
+- Static: CRLF preserved, targeted diff check clean, signatures checked. Not compiled, no PIE.
+- PIE checks: idle + thirsty plant + 「水やりしていただけますか」 -> `[PlayerTask] ... accepted`, `plan created`, she waters;
+  no thirsty plant -> she declines (or the rejection line). Idle + 「テーブルを片付けて」 before ordering -> tidy plan.
+  While watering, speak near the end -> `embodied policy stop -> continue`, then with an action
+  `scored ... finish step first`, line, `releasing held action ... step_completed`.
+
+## Normal-play customer deferral + "please wait" line (2026-11-30, user requested; source changed, NOT built/tested)
+
+- User chose: normal play may defer a customer request, decided by the step-switch local score (D-012), with a fixed line.
+- Finding: before this, normal play never deferred: the LLM embodied policy only chose continue/soft_pause/stop/
+  transition for the body, and strategy actions were broadcast immediately; deferral existed only in the console
+  StepSwitch experiment.
+- `LLMClient.cpp`: before each strategy action broadcast (single action and both action_sequence paths) asks
+  `UNPCAutonomyComponent::TryDeferCustomerActionUntilStepBoundary`; if held, the reply still plays and
+  `CustomerDeferralLine` is queued after it (or spoken directly if the reply is empty). New player requests cancel a
+  held action. `DispatchHeldCustomerAction` broadcasts it later.
+- `NPCAutonomyComponent.h/.cpp`: CVar `Cafe.CustomerDeferral` (default 1); eligibility = BuiltInQueue task step of the
+  active plan still running, not ambient/seated, no experiment running, remaining work known; score via
+  `ComputePlanConcern` + `StepSwitchScoring::FinishBonus` exactly as D-010; on defer resumes a soft-paused step, sets a
+  remaining+6 s timeout. `AdvanceOrFinishPlan` step boundary parks remaining steps / completes plan, then dispatches.
+  `InterruptAutonomy` dispatches a held action on exit (teardown reasons drop it). Logs `[CustomerDeferral]`.
+- In practice the formula defers only when the current step is nearly done (G(t) > 0 means < 3 s left for an equal-
+  commitment task plan; low-commitment plans need < ~0.7 s). This is by design of D-010, not a bug.
+- Static only: targeted `git diff --check` clean, CRLF preserved, signatures checked. NOT compiled, no PIE, not packaged.
+- PIE check: let her water a plant / do a task, speak a service request (e.g. 「席に案内してください」) near the end of the
+  step: expect `[CustomerDeferral] scored ... -> finish step first`, the reply then 「少々お待ちください…」, step finishes,
+  `releasing held action ... step_completed`, then the guide starts. Early in a long step expect `-> customer now`.
+  Also: `Cafe.CustomerDeferral 0` restores immediate behavior; F10 restart while held; new utterance while held.
+- Cloud demo still runs the previous package; a rebuild + repackage + re-upload is required for Arcware.
+
 ## Git checkpoint requested (2026-11-25)
 
 - User requested a local Git commit of the latest project, superseding earlier no-commit instructions for this

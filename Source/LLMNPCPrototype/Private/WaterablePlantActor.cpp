@@ -172,6 +172,52 @@ static FAutoConsoleCommandWithWorldAndArgs GCafePlantNpcWaterCommand(
 		PrintPlantConsoleLine(FString::Printf(TEXT("NpcWater %s started=%d"), *Args[0], bStarted ? 1 : 0));
 	}));
 
+// D-014 demo: unlike Cafe.Plant.NpcWater (an ambient one-off action), this creates a real one-step watering plan,
+// so it can be deferred (judgment 1) and suspended into the plan pool (judgment 2).
+static FAutoConsoleCommandWithWorldAndArgs GCafeDemoWaterCommand(
+	TEXT("Cafe.Demo.Water"),
+	TEXT("Cafe.Demo.Water [PlantID] [start moisture, default 40]: set the plant dry and let the NPC start a real watering "
+		"plan on it (research-mode demo)."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		UNPCAutonomyComponent* Autonomy = FindAutonomyComponent(World);
+		if (!World || !Autonomy)
+		{
+			PrintPlantConsoleLine(TEXT("Cafe.Demo.Water: autonomy component not found (is PIE running?)"));
+			return;
+		}
+		AWaterablePlantActor* Plant = Args.Num() > 0 ? FindPlantByID(World, Args[0]) : nullptr;
+		if (!Plant && Args.Num() == 0)
+		{
+			for (TActorIterator<AWaterablePlantActor> It(World); It; ++It)
+			{
+				if (It->bEnabled && !It->IsReserved() && (!Plant || It->PlantID < Plant->PlantID))
+				{
+					Plant = *It;
+				}
+			}
+		}
+		if (!Plant)
+		{
+			PrintPlantConsoleLine(TEXT("usage: Cafe.Demo.Water [PlantID] [moisture] (plant not found; see Cafe.Plant.List)"));
+			return;
+		}
+		const float StartMoisture = Args.Num() > 1 ? FMath::Clamp(FCString::Atof(*Args[1]), 0.0f, 59.0f) : 40.0f;
+		if (!Plant->IsReserved())
+		{
+			Plant->SetWaterNeed(100.0f - StartMoisture, false);
+		}
+		FString Rejection;
+		const bool bStarted = Autonomy->StartResearchDemoWatering(Plant->PlantID, Rejection);
+		PrintPlantConsoleLine(FString::Printf(
+			TEXT("Demo.Water %s moisture=%.0f plan=%d%s  ResearchMode=%s"),
+			*Plant->PlantID,
+			Plant->GetMoisture(),
+			bStarted ? 1 : 0,
+			Rejection.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" (%s)"), *Rejection),
+			UNPCAutonomyComponent::IsResearchModeEnabled() ? TEXT("ON") : TEXT("OFF")));
+	}));
+
 AWaterablePlantActor::AWaterablePlantActor()
 {
 	PrimaryActorTick.bCanEverTick = true;
@@ -231,7 +277,7 @@ AWaterablePlantActor::AWaterablePlantActor()
 	WaterNeed = 75.0f;
 	NeedsWaterThreshold = 50.0f;
 	bEnableMoistureDecay = true;
-	MoistureDecayPerSecond = 0.1f;
+	MoistureDecayPerSecond = 0.15f; // 1.5x the original 0.1 so watering need appears sooner in demos
 	NeedsWaterEnterMoisture = 60.0f;
 	NeedsWaterClearMoisture = 95.0f;
 	bRandomizeInitialMoisture = true;
@@ -261,9 +307,9 @@ void AWaterablePlantActor::BeginPlay()
 	Super::BeginPlay();
 	if (bRandomizeInitialMoisture)
 	{
-		// Deterministic per-plant stagger so reruns are comparable: moisture 69..100.
+		// Deterministic per-plant stagger so reruns are comparable: moisture 35..49 (below 50 at start).
 		const uint32 Hash = GetTypeHash(PlantID.ToLower());
-		const float InitialMoisture = 100.0f - static_cast<float>(Hash % 31u);
+		const float InitialMoisture = 49.0f - static_cast<float>(Hash % 15u);
 		UE_LOG(
 			LogTemp,
 			Log,
@@ -548,7 +594,12 @@ void AWaterablePlantActor::UpdatePlayerWatering(float DeltaSeconds)
 		return;
 	}
 
+	const float MoistureBefore = GetMoisture();
 	AddMoisture(FMath::Max(PlayerWateringMoisturePerSecond, 0.0f) * DeltaSeconds, TEXT("player_watering"));
+	if (GetMoisture() > MoistureBefore && GetWorld())
+	{
+		LastPlayerWateringWorldTime = GetWorld()->GetTimeSeconds();
+	}
 	if (GetMoisture() + KINDA_SMALL_NUMBER >= 100.0f)
 	{
 		StopPlayerWatering(TEXT("full"));

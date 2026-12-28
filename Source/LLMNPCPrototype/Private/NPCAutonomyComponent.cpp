@@ -2,6 +2,8 @@
 
 #include "NPCAutonomyComponent.h"
 
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/MorphTarget.h"
 #include "CafeTargetPointActor.h"
@@ -32,9 +34,40 @@
 #include "Serialization/JsonWriter.h"
 #include "TableMarkerActor.h"
 #include "WaterablePlantActor.h"
+#include "Misc/ScopeExit.h"
+#include "StepSwitchScoring.h"
+#include "TimerManager.h"
 
 namespace
 {
+	// D-012 normal-play customer deferral. 1 = on (default), 0 = always go to the customer at once.
+	TAutoConsoleVariable<int32> CVarCafeCustomerDeferral(
+		TEXT("Cafe.CustomerDeferral"),
+		1,
+		TEXT("Normal play: 1 = finish the current task step first when the step-switch local score prefers it "
+			"(says a short 'please wait' line), 0 = always serve the customer immediately."),
+		ECVF_Default);
+
+	TAutoConsoleVariable<float> CVarCafeCustomerDeferralNeutralSeconds(
+		TEXT("Cafe.CustomerDeferral.NeutralSeconds"),
+		6.0f,
+		TEXT("Normal play only: zero point N (seconds) of the finish convenience 40*(N-t)/(N+t) used by the "
+			"finish-this-step deferral. With medium commitment she finishes first when less than N seconds remain. "
+			"3 = the frozen experiment value (D-010). Step-switch / plan-pool experiments always use 3."),
+		ECVF_Default);
+
+	// D-014 demo comparison switch. 1 = this study's judgments on (default), 0 = control condition.
+	TAutoConsoleVariable<int32> CVarCafeResearchMode(
+		TEXT("Cafe.ResearchMode"),
+		1,
+		TEXT("Demo comparison: 1 = research judgments ON (finish-this-step deferral, plan-pool goal check; default), "
+			"0 = OFF control (customer always first, a suspended plan resumes as it was). Toggle in game with F9. "
+			"Experiments (Cafe.StepSwitch.*, Cafe.PlanPool.*) are not affected; keep 1 for research runs."),
+		ECVF_Default);
+
+	constexpr TCHAR ResearchModeThanksForWateringLine[] = TEXT("あ、お水をあげてくださったんですね。ありがとうございます。");
+	constexpr double ResearchModeNoteSeconds = 12.0;
+
 	constexpr uint64 FastValidationDebugMessageKey = 170041;
 	TWeakObjectPtr<UNPCAutonomyComponent> GPrimaryAutonomyComponent;
 
@@ -236,6 +269,10 @@ UNPCAutonomyComponent::UNPCAutonomyComponent()
 		TEXT("/Game/Characters/OriginalCafeMaid/Animations/Anim_Surprised_OCM.Anim_Surprised_OCM")));
 	ShushGestureAnimation = TSoftObjectPtr<UAnimSequenceBase>(FSoftObjectPath(
 		TEXT("/Game/Characters/OriginalCafeMaid/Animations/Anim_Telling_A_Secret_OCM.Anim_Telling_A_Secret_OCM")));
+	ResearchThanksGestureMontage = TSoftObjectPtr<UAnimMontage>(FSoftObjectPath(
+		TEXT("/Game/Characters/OriginalCafeMaid/Animations/AM_Greet.AM_Greet")));
+	ResearchThanksHoldSeconds = 2.5f;
+	ResearchThanksFacePlayerMaxDistance = 600.0f;
 	bEnablePlayerSpeechStartle = true;
 	PlayerSpeechStartleBaseChance = 0.05f;
 	PlayerSpeechStartleFocusWeight = 0.5f;
@@ -1074,6 +1111,23 @@ void UNPCAutonomyComponent::NotifyNPCEnteredSeat(const FString& SeatID)
 
 void UNPCAutonomyComponent::InterruptAutonomy(const FString& Reason)
 {
+	// Anything that ends the deferred step early must still send her to the waiting customer afterwards.
+	// Teardown (end_play / autonomy_disabled) drops it instead of dispatching into a dying scene.
+	const bool bTeardown = Reason.Equals(TEXT("end_play"), ESearchCase::IgnoreCase)
+		|| Reason.Equals(TEXT("autonomy_disabled"), ESearchCase::IgnoreCase);
+	if (bTeardown)
+	{
+		CancelDeferredCustomerAction(Reason);
+	}
+	AbandonSwitchJudgment(FString::Printf(TEXT("interrupted:%s"), *Reason));
+	const bool bFlushHeldCustomerAction = bCustomerActionDeferred;
+	ON_SCOPE_EXIT
+	{
+		if (bFlushHeldCustomerAction)
+		{
+			FlushDeferredCustomerAction(FString::Printf(TEXT("interrupted:%s"), *Reason));
+		}
+	};
 	if (bSeatInvitationApproachInProgress || bSeatInvitationPending)
 	{
 		CancelSeatInvitation(Reason, false, false);
@@ -1340,6 +1394,192 @@ bool UNPCAutonomyComponent::RequestDiningAreaCleanup(const FString& TableID)
 	return true;
 }
 
+bool UNPCAutonomyComponent::IsResearchModeEnabled()
+{
+	return CVarCafeResearchMode.GetValueOnGameThread() > 0;
+}
+
+void UNPCAutonomyComponent::SetResearchModeEnabled(bool bEnabled)
+{
+	CVarCafeResearchMode->Set(bEnabled ? 1 : 0, ECVF_SetByConsole);
+	UE_LOG(LogTemp, Warning, TEXT("[ResearchMode] %s"), bEnabled ? TEXT("ON") : TEXT("OFF"));
+	if (UNPCAutonomyComponent* Primary = GetPrimaryAutonomyComponent())
+	{
+		Primary->SetResearchModeNote(bEnabled
+			? TEXT("研究モードを ON に切り替えました")
+			: TEXT("研究モードを OFF に切り替えました（対照条件）"));
+		TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+		Payload->SetBoolField(TEXT("enabled"), bEnabled);
+		Primary->RecordResearchEvent(TEXT("research_mode_changed"), Payload);
+	}
+}
+
+bool UNPCAutonomyComponent::IsNormalPlayForResearchMode() const
+{
+	return StepSwitchPhase == 0
+		&& PlanPoolValidationRun == EPlanPoolValidationRun::Regression
+		&& !bPlanPoolExperimentFrozen
+		&& !bPlanPoolValidationFrozen
+		&& !bPlanArbitrationAutoRunning
+		&& !bPlanArbitrationExecuteAutoRunning
+		&& !bPlanArbitrationBatchRunning
+		&& !bPlanPoolValidationAutoRunning
+		&& !IsPlanPoolContinuityValidationRunning();
+}
+
+void UNPCAutonomyComponent::SetResearchModeNote(const FString& Note)
+{
+	ResearchModeNote = Note;
+	const UWorld* World = GetWorld();
+	ResearchModeNoteWorldTime = World ? World->GetTimeSeconds() : 0.0;
+	UE_LOG(LogTemp, Log, TEXT("[ResearchMode] note: %s"), *Note);
+}
+
+FString UNPCAutonomyComponent::GetResearchModeRecentNote() const
+{
+	const UWorld* World = GetWorld();
+	if (ResearchModeNote.IsEmpty() || !World || ResearchModeNoteWorldTime < 0.0
+		|| World->GetTimeSeconds() - ResearchModeNoteWorldTime > ResearchModeNoteSeconds)
+	{
+		return FString();
+	}
+	return ResearchModeNote;
+}
+
+FString UNPCAutonomyComponent::GetResearchModeStepStatus() const
+{
+	if (!bActivityRunning || CurrentActivityID.IsEmpty())
+	{
+		return SuspendedPlans.IsEmpty()
+			? FString()
+			: FString::Printf(TEXT("保留中の計画: %d"), SuspendedPlans.Num());
+	}
+	const bool bWaterWork = CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase);
+	const float Remaining = ActionQueueComponent ? ActionQueueComponent->GetWorkSecondsRemaining(bWaterWork) : -1.0f;
+	FString Line = Remaining >= 0.0f
+		? FString::Printf(TEXT("作業中: %s  残り %.1f 秒"), *CurrentActivityID, Remaining)
+		: FString::Printf(TEXT("作業中: %s（移動・準備中）"), *CurrentActivityID);
+	if (bWaterWork && BoundWaterPlant.IsValid())
+	{
+		Line += FString::Printf(TEXT("  [%s 水分 %.0f]"), *BoundWaterPlant->PlantID, BoundWaterPlant->GetMoisture());
+	}
+	if (!SuspendedPlans.IsEmpty())
+	{
+		Line += FString::Printf(TEXT("  / 保留中: %d"), SuspendedPlans.Num());
+	}
+	if (const FString JudgmentMode = GetSwitchJudgmentModeName(); IsResearchModeEnabled() && JudgmentMode != TEXT("demo"))
+	{
+		Line += FString::Printf(TEXT("  / 判断方式: %s"), *JudgmentMode);
+	}
+	return Line;
+}
+
+bool UNPCAutonomyComponent::StartResearchDemoWatering(const FString& PlantID, FString& OutRejection)
+{
+	TGuardValue<FString> ForcedPlantGuard(ForcedWaterPlantID, PlantID.TrimStartAndEnd());
+	return RequestPlayerTask(TEXT("water_plant"), OutRejection, true);
+}
+
+bool UNPCAutonomyComponent::RequestPlayerTask(const FString& TaskName, FString& OutRejection, bool bResearchDemo)
+{
+	OutRejection.Reset();
+	ResolveReferences();
+	if (!bAutonomyEnabled || !ServiceManager || !MaidNPCActor || !ActionQueueComponent || !GetWorld())
+	{
+		OutRejection = TEXT("autonomy_unavailable");
+		return false;
+	}
+
+	const FString Task = TaskName.TrimStartAndEnd().ToLower();
+	TArray<FString> Steps;
+	FString Goal;
+	if (Task == TEXT("water_plant") || Task == TEXT("water_flower") || Task == TEXT("water"))
+	{
+		bool bAnyPlantNeedsWater = false;
+		for (TActorIterator<AWaterablePlantActor> It(GetWorld()); It; ++It)
+		{
+			if (It->NeedsWater())
+			{
+				bAnyPlantNeedsWater = true;
+				break;
+			}
+		}
+		if (!bAnyPlantNeedsWater)
+		{
+			OutRejection = TEXT("no_plant_needs_water");
+			return false;
+		}
+		Steps.Add(TEXT("water_flower"));
+		Goal = bResearchDemo ? TEXT("植物の水やり") : TEXT("お客様に頼まれた植物の水やり");
+	}
+	else if (Task == TEXT("tidy_area") || Task == TEXT("tidy") || Task == TEXT("clean_table"))
+	{
+		// After a served meal the existing customer-table cleanup flow is the right one.
+		if (ServiceManager->CurrentState == ECafeServiceState::Served)
+		{
+			if (RequestDiningAreaCleanup(TEXT("current_table")))
+			{
+				return true;
+			}
+			OutRejection = TEXT("cleanup_rejected");
+			return false;
+		}
+		Steps.Add(TEXT("inspect_table_area"));
+		Steps.Add(TEXT("tidy_table_area"));
+		Goal = TEXT("お客様に頼まれたテーブル周りの整理");
+	}
+	else
+	{
+		OutRejection = TEXT("unknown_task");
+		return false;
+	}
+	for (const FString& StepID : Steps)
+	{
+		if (!FindActivityDefinition(StepID))
+		{
+			OutRejection = FString::Printf(TEXT("activity_missing:%s"), *StepID);
+			return false;
+		}
+	}
+
+	// The requested task takes the foreground; an unfinished daily plan is parked, not erased.
+	InterruptAutonomy(bResearchDemo ? TEXT("research_demo_task") : TEXT("player_task_request"));
+	if (Steps.Contains(TEXT("tidy_table_area")))
+	{
+		WorldStateTags.Add(FName(TEXT("dining_area_needs_tidy")), true);
+	}
+	for (const FString& StepID : Steps)
+	{
+		ActivityCooldownUntil.Remove(StepID);
+	}
+	ActivePlan.Goal = Goal;
+	ActivePlan.Steps = Steps;
+	ActivePlan.CurrentStepIndex = 0;
+	ActivePlan.Commitment = TEXT("medium");
+	ActivePlan.Trigger = FString(bResearchDemo ? TEXT("research_demo:") : TEXT("player_task_request:")) + Task;
+	ActivePlan.Status = ENPCAutonomyPlanStatus::Active;
+	ActivePlanID = NextSuspendedPlanID++;
+	ActivePlanResumeCount = 0;
+	ActivePlanResumeAttemptCount = 0;
+	ActivePlanResumeFailureCount = 0;
+	bActivePlanPendingResumeStart = false;
+	LastDecisionReason = ActivePlan.Trigger;
+	MarkMeaningfulContextChange(ActivePlan.Trigger);
+
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("task"), Task);
+	Payload->SetNumberField(TEXT("plan_id"), ActivePlanID);
+	RecordResearchEvent(TEXT("player_task_requested"), Payload);
+	UE_LOG(LogTemp, Log, TEXT("[PlayerTask] plan created. Task=%s Steps=%d PlanID=%d"), *Task, Steps.Num(), ActivePlanID);
+
+	if (!TryStartCurrentPlanStep())
+	{
+		ScheduleNextDecision(0.0f);
+		UE_LOG(LogTemp, Log, TEXT("[PlayerTask] plan queued until the NPC is ready."));
+	}
+	return true;
+}
+
 bool UNPCAutonomyComponent::GetWorldStateTag(FName Tag) const
 {
 	if (const bool* Value = WorldStateTags.Find(Tag))
@@ -1352,6 +1592,238 @@ bool UNPCAutonomyComponent::GetWorldStateTag(FName Tag) const
 void UNPCAutonomyComponent::NotifyPlayerInteraction()
 {
 	InterruptAutonomy(TEXT("player_interaction"));
+}
+
+float UNPCAutonomyComponent::GetDeferralNeutralSeconds()
+{
+	return FMath::Clamp(CVarCafeCustomerDeferralNeutralSeconds.GetValueOnGameThread(), 0.5f, 60.0f);
+}
+
+bool UNPCAutonomyComponent::IsCurrentStepDeferrable() const
+{
+	if (CVarCafeCustomerDeferral.GetValueOnGameThread() <= 0
+		|| StepSwitchPhase != 0
+		|| PlanPoolValidationRun != EPlanPoolValidationRun::Regression)
+	{
+		return false;
+	}
+	// Only an ordinary queued task step that the NPC is still performing can be finished first.
+	if (!bActivityRunning
+		|| bCurrentActivityIsAmbient
+		|| !ActionQueueComponent
+		|| RuntimePhase != ENPCAutonomyRuntimePhase::BuiltInQueue
+		|| IsSeatedConversationActive()
+		|| ActivePlan.Status != ENPCAutonomyPlanStatus::Active
+		|| !ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex)
+		|| !ActivePlan.Steps[ActivePlan.CurrentStepIndex].TrimStartAndEnd().Equals(CurrentActivityID, ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+	const FNPCAutonomyActivityDefinition* Activity = FindActivityDefinition(CurrentActivityID);
+	return Activity && Activity->Category == ENPCAutonomyActivityCategory::Task;
+}
+
+bool UNPCAutonomyComponent::ShouldFinishCurrentStepFirst(const FString& RequestKind, float& OutRemaining)
+{
+	OutRemaining = -1.0f;
+	if (!IsCurrentStepDeferrable())
+	{
+		return false;
+	}
+	if (!IsResearchModeEnabled())
+	{
+		// D-014 control condition: no judgment 1, the customer always comes first and the step is cut off now.
+		SetResearchModeNote(FString::Printf(
+			TEXT("研究モード OFF: 判断なし → 「%s」を中断してすぐ顧客対応"), *CurrentActivityID));
+		TSharedRef<FJsonObject> OffPayload = MakeShared<FJsonObject>();
+		OffPayload->SetStringField(TEXT("action_type"), RequestKind);
+		OffPayload->SetStringField(TEXT("activity"), CurrentActivityID);
+		OffPayload->SetStringField(TEXT("decision"), TEXT("customer_now_research_mode_off"));
+		RecordResearchEvent(TEXT("customer_deferral_skipped_research_off"), OffPayload);
+		UE_LOG(LogTemp, Log, TEXT("[CustomerDeferral] research mode OFF: customer now. Action=%s Activity=%s"), *RequestKind, *CurrentActivityID);
+		return false;
+	}
+
+	// D-015: modes A-E already judged this request together with the reply. Otherwise use the demo rule below.
+	bool bJudgedFinishFirst = false;
+	if (TryUseSwitchJudgment(RequestKind, bJudgedFinishFirst, OutRemaining))
+	{
+		return bJudgedFinishFirst;
+	}
+
+	// Same local score as the step-switch experiment (D-010): old plan with the signed finish convenience G(t)
+	// versus a not-started medium-commitment customer task with no finish credit. Unknown time means no deferral.
+	const bool bWaterWork = CurrentActivityID.Equals(TEXT("water_flower"), ESearchCase::IgnoreCase);
+	const float Remaining = ActionQueueComponent->GetWorkSecondsRemaining(bWaterWork);
+	// Normal play uses a tunable zero point (default 6 s) so a nearly finished step is visible after LLM reply latency.
+	const float NeutralSeconds = GetDeferralNeutralSeconds();
+	const TOptional<float> FinishBonus = StepSwitchScoring::FinishBonus(Remaining, NeutralSeconds);
+	if (!FinishBonus.IsSet())
+	{
+		UE_LOG(LogTemp, Log, TEXT("[CustomerDeferral] skipped: remaining work unknown. Activity=%s"), *CurrentActivityID);
+		SetResearchModeNote(FString::Printf(TEXT("判断1: 「%s」の残り時間が不明（移動中など）→ 今すぐ切り替え"), *CurrentActivityID));
+		return false;
+	}
+	const float OldBonus = FinishBonus.GetValue();
+	FString OldBreakdown;
+	const float OldScore = ComputePlanConcern(ActivePlan, -1.0, &OldBreakdown, &OldBonus);
+
+	FNPCAutonomyPlan CustomerPlan;
+	CustomerPlan.Goal = FString::Printf(TEXT("customer_request:%s"), *RequestKind);
+	CustomerPlan.Steps.Add(CurrentActivityID); // Stands in for one task step; only its category is scored.
+	CustomerPlan.CurrentStepIndex = 0;
+	CustomerPlan.Commitment = TEXT("medium");
+	CustomerPlan.Status = ENPCAutonomyPlanStatus::Active;
+	const float NoFinishBonus = 0.0f;
+	FString CustomerBreakdown;
+	const float CustomerScore = ComputePlanConcern(CustomerPlan, -1.0, &CustomerBreakdown, &NoFinishBonus);
+
+	// Equality gives the customer priority, as in the experiment.
+	const bool bDefer = OldScore > CustomerScore;
+	{
+		TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+		Payload->SetStringField(TEXT("action_type"), RequestKind);
+		Payload->SetStringField(TEXT("activity"), CurrentActivityID);
+		Payload->SetNumberField(TEXT("plan_id"), ActivePlanID);
+		Payload->SetNumberField(TEXT("step_index"), ActivePlan.CurrentStepIndex);
+		Payload->SetNumberField(TEXT("remaining_seconds"), Remaining);
+		Payload->SetNumberField(TEXT("finish_bonus"), OldBonus);
+		Payload->SetNumberField(TEXT("neutral_seconds"), NeutralSeconds);
+		Payload->SetNumberField(TEXT("old_score"), OldScore);
+		Payload->SetNumberField(TEXT("customer_score"), CustomerScore);
+		Payload->SetStringField(TEXT("decision"), bDefer ? TEXT("finish_step_then_customer") : TEXT("customer_now"));
+		RecordResearchEvent(TEXT("customer_deferral_scored"), Payload);
+	}
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[CustomerDeferral] scored. Action=%s Activity=%s Remaining=%.2fs Neutral=%.1fs Old=%.1f (%s) Customer=%.1f (%s) -> %s"),
+		*RequestKind,
+		*CurrentActivityID,
+		Remaining,
+		NeutralSeconds,
+		OldScore,
+		*OldBreakdown,
+		CustomerScore,
+		*CustomerBreakdown,
+		bDefer ? TEXT("finish step first") : TEXT("customer now"));
+	OutRemaining = Remaining;
+	SetResearchModeNote(bDefer
+		? FString::Printf(TEXT("判断1: このステップを終えてから対応（残り %.1f 秒, 作業 %.0f > 顧客 %.0f）"), Remaining, OldScore, CustomerScore)
+		: FString::Printf(TEXT("判断1: 今すぐ切り替え（残り %.1f 秒, 作業 %.0f ≤ 顧客 %.0f）"), Remaining, OldScore, CustomerScore));
+	return bDefer;
+}
+
+bool UNPCAutonomyComponent::TryDeferCustomerActionUntilStepBoundary(
+	const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity)
+{
+	const FString NormalizedType = ActionType.TrimStartAndEnd().ToLower();
+	if (CVarCafeCustomerDeferral.GetValueOnGameThread() <= 0
+		|| bCustomerActionDeferred
+		|| NormalizedType.IsEmpty()
+		|| NormalizedType == TEXT("none")
+		|| NormalizedType == TEXT("end_seated_conversation")
+		|| NormalizedType == TEXT("sit_opposite_player"))
+	{
+		return false;
+	}
+	// Experiments keep their own arbitration and must not see this normal-play behavior.
+	if (StepSwitchPhase != 0 || PlanPoolValidationRun != EPlanPoolValidationRun::Regression)
+	{
+		return false;
+	}
+	float Remaining = -1.0f;
+	if (!ShouldFinishCurrentStepFirst(NormalizedType, Remaining))
+	{
+		return false;
+	}
+
+	bCustomerActionDeferred = true;
+	DeferredCustomerActionType = ActionType;
+	DeferredCustomerActionTiming = Timing;
+	DeferredCustomerActionItem = Item;
+	DeferredCustomerActionQuantity = Quantity;
+	DeferredCustomerPlanID = ActivePlanID;
+	DeferredCustomerStepIndex = ActivePlan.CurrentStepIndex;
+	// A soft pause from the embodied response would stall the step: let it run to its boundary now.
+	if (ActionQueueComponent->ResumeActiveQueuedAnimation())
+	{
+		UE_LOG(LogTemp, Log, TEXT("[CustomerDeferral] resumed the paused step so it can finish."));
+	}
+	bResumePausedActivityAfterReply = false;
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(EmbodiedResponseResumeTimerHandle);
+		// Safety net: never keep the customer waiting past the measured remaining time plus a margin.
+		World->GetTimerManager().SetTimer(
+			DeferredCustomerTimeoutHandle,
+			this,
+			&UNPCAutonomyComponent::HandleDeferredCustomerActionTimeout,
+			Remaining + 6.0f,
+			false);
+	}
+	return true;
+}
+
+void UNPCAutonomyComponent::CancelDeferredCustomerAction(const FString& Reason)
+{
+	if (!bCustomerActionDeferred)
+	{
+		return;
+	}
+	bCustomerActionDeferred = false;
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(DeferredCustomerTimeoutHandle);
+	}
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("action_type"), DeferredCustomerActionType);
+	Payload->SetStringField(TEXT("reason"), Reason);
+	RecordResearchEvent(TEXT("customer_deferral_cancelled"), Payload);
+	UE_LOG(LogTemp, Log, TEXT("[CustomerDeferral] held action dropped. Action=%s Reason=%s"), *DeferredCustomerActionType, *Reason);
+}
+
+void UNPCAutonomyComponent::FlushDeferredCustomerAction(const FString& Reason)
+{
+	if (!bCustomerActionDeferred)
+	{
+		return;
+	}
+	// Clear first: dispatching may re-enter InterruptAutonomy through the service flow.
+	bCustomerActionDeferred = false;
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(DeferredCustomerTimeoutHandle);
+	}
+	const FString ActionType = DeferredCustomerActionType;
+	const FString Timing = DeferredCustomerActionTiming;
+	const FString Item = DeferredCustomerActionItem;
+	const int32 Quantity = DeferredCustomerActionQuantity;
+
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("action_type"), ActionType);
+	Payload->SetStringField(TEXT("reason"), Reason);
+	RecordResearchEvent(TEXT("customer_deferral_dispatched"), Payload);
+	UE_LOG(LogTemp, Log, TEXT("[CustomerDeferral] releasing held action. Action=%s Reason=%s"), *ActionType, *Reason);
+
+	if (ULLMClient* Client = ULLMClient::GetMostRecentInteractiveClient())
+	{
+		Client->DispatchHeldCustomerAction(ActionType, Timing, Item, Quantity);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[CustomerDeferral] no LLM client to dispatch the held action."));
+	}
+}
+
+void UNPCAutonomyComponent::HandleDeferredCustomerActionTimeout()
+{
+	if (!bCustomerActionDeferred)
+	{
+		return;
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[CustomerDeferral] step did not end in time; going to the customer now."));
+	InterruptAutonomy(TEXT("customer_deferral_timeout")); // Flushes the held action on exit.
 }
 
 bool UNPCAutonomyComponent::IsAutonomyActivityRunning() const
@@ -1467,6 +1939,16 @@ FString UNPCAutonomyComponent::BuildInteractiveDialogueContext(const FCafeWorldS
 		ServiceObject->SetBoolField(TEXT("guide_in_progress"), WorldSnapshot.Service.bGuideInProgress);
 		ServiceObject->SetStringField(TEXT("table_id"), WorldSnapshot.Service.CurrentTableID);
 		Root->SetObjectField(TEXT("service"), ServiceObject);
+		// D-013: lets the reply know whether a requested watering task is possible right now.
+		TArray<TSharedPtr<FJsonValue>> ThirstyPlants;
+		for (const FCafePlantSnapshot& Plant : WorldSnapshot.Plants)
+		{
+			if (Plant.bNeedsWater)
+			{
+				ThirstyPlants.Add(MakeShared<FJsonValueString>(Plant.Id));
+			}
+		}
+		Root->SetArrayField(TEXT("plants_needing_water"), ThirstyPlants);
 
 		TSharedRef<FJsonObject> PlayerObject = MakeShared<FJsonObject>();
 		PlayerObject->SetBoolField(TEXT("exists"), WorldSnapshot.Player.bExists);
@@ -2450,11 +2932,13 @@ FString UNPCAutonomyComponent::GetActivityUnavailableReason(const FNPCAutonomyAc
 	{
 		return TEXT("no_seat_opposite_player_or_not_served");
 	}
-	if (!Activity.RequiredWorldStateTag.IsNone() && !GetWorldStateTag(Activity.RequiredWorldStateTag))
+	if (!Activity.RequiredWorldStateTag.IsNone() && !GetWorldStateTag(Activity.RequiredWorldStateTag)
+		&& !(bIgnoreWaterNeedForResume && IsWaterActivity(Activity)))
 	{
 		return FString::Printf(TEXT("world_state_missing:%s"), *Activity.RequiredWorldStateTag.ToString());
 	}
-	if (!Activity.TargetSceneTag.TrimStartAndEnd().IsEmpty() && !HasSceneTargetTag(Activity.TargetSceneTag))
+	if (!Activity.TargetSceneTag.TrimStartAndEnd().IsEmpty() && !HasSceneTargetTag(Activity.TargetSceneTag)
+		&& !(bIgnoreWaterNeedForResume && IsWaterActivity(Activity)))
 	{
 		return FString::Printf(TEXT("no_scene_target:%s"), *Activity.TargetSceneTag);
 	}
@@ -2587,7 +3071,12 @@ ENPCPlanGate UNPCAutonomyComponent::EvaluateSuspendedPlanGate(
 		&& !SuspendedPlan.UnfinishedWaterPlantID.IsEmpty())
 	{
 		FString WaterReason;
-		if (!ValidateWaterStepForResume(SuspendedPlan.UnfinishedWaterPlantID, WaterReason, bEmitLog))
+		const bool bWaterValid = ValidateWaterStepForResume(SuspendedPlan.UnfinishedWaterPlantID, WaterReason, bEmitLog);
+		// D-014 research mode OFF: the goal is not re-checked, so an already watered target does not end the plan.
+		const bool bIgnoredStaleTarget = !bWaterValid
+			&& bIgnoreWaterNeedForResume
+			&& WaterReason.Equals(TEXT("target_no_longer_needs_water"), ESearchCase::IgnoreCase);
+		if (!bWaterValid && !bIgnoredStaleTarget)
 		{
 			OutReason = WaterReason;
 			return WaterReason.Equals(TEXT("target_reserved_by_other"), ESearchCase::IgnoreCase)
@@ -3022,6 +3511,7 @@ bool UNPCAutonomyComponent::ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDe
 	}
 
 	// 2. Invalid is the only local abandonment.
+	bool bThanksPerformanceStarted = false;
 	for (const FNPCPlanPoolCandidateResult& Result : Decision.Candidates)
 	{
 		if (Result.Gate == ENPCPlanGate::Invalid)
@@ -3029,9 +3519,16 @@ bool UNPCAutonomyComponent::ApplyPlanPoolLocalDecision(const FNPCPlanPoolLocalDe
 			const int32 Index = FindSuspendedPlanIndexByID(Result.PlanID);
 			if (SuspendedPlans.IsValidIndex(Index))
 			{
+				const FNPCSuspendedPlan AbandonedPlan = SuspendedPlans[Index];
 				AbandonSuspendedPlan(Index, Result.GateReason);
+				bThanksPerformanceStarted |= MaybeThankPlayerForWatering(AbandonedPlan, Result.GateReason);
 			}
 		}
+	}
+	if (bThanksPerformanceStarted)
+	{
+		// D-014: she stays for the thanks; other kept plans are judged again once the hold in the action queue ends.
+		return true;
 	}
 
 	// 3. Best Ready plan lost to a stronger concern: keep everything.
@@ -3118,9 +3615,244 @@ bool UNPCAutonomyComponent::TryResumeBestSuspendedPlan()
 		return false;
 	}
 
+	if (!IsResearchModeEnabled() && IsNormalPlayForResearchMode())
+	{
+		return TryResumeSuspendedPlanWithoutResearchJudgment();
+	}
+
 	FNPCPlanPoolLocalDecision Decision;
 	ComputePlanPoolLocalDecision(Decision);
 	return ApplyPlanPoolLocalDecision(Decision);
+}
+
+bool UNPCAutonomyComponent::MaybeThankPlayerForWatering(const FNPCSuspendedPlan& Plan, const FString& GateReason)
+{
+	if (!GateReason.Equals(TEXT("target_no_longer_needs_water"), ESearchCase::IgnoreCase)
+		|| Plan.UnfinishedWaterPlantID.IsEmpty()
+		|| !IsNormalPlayForResearchMode()
+		|| PlanPoolExperimentInjectedPlanIDs.Contains(Plan.PlanID))
+	{
+		return false;
+	}
+	const AWaterablePlantActor* Plant = nullptr;
+	if (UWorld* World = GetWorld())
+	{
+		for (TActorIterator<AWaterablePlantActor> It(World); It; ++It)
+		{
+			if (It->PlantID.Equals(Plan.UnfinishedWaterPlantID, ESearchCase::IgnoreCase))
+			{
+				Plant = *It;
+				break;
+			}
+		}
+	}
+	// Only when the player really added water after she had to stop; otherwise there is nobody to thank.
+	const bool bPlayerWatered = Plant
+		&& Plan.SuspendedAtWorldTime >= 0.0
+		&& Plant->GetLastPlayerWateringWorldTime() >= Plan.SuspendedAtWorldTime;
+	SetResearchModeNote(bPlayerWatered
+		? FString::Printf(TEXT("判断2: %s はもう水やり不要（お客様が水やり済み）→ 保留計画を中止"), *Plan.UnfinishedWaterPlantID)
+		: FString::Printf(TEXT("判断2: %s はもう水やり不要 → 保留計画を中止"), *Plan.UnfinishedWaterPlantID));
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetNumberField(TEXT("plan_id"), Plan.PlanID);
+	Payload->SetStringField(TEXT("plant_id"), Plan.UnfinishedWaterPlantID);
+	Payload->SetBoolField(TEXT("player_watered"), bPlayerWatered);
+	RecordResearchEvent(TEXT("research_mode_stale_plan_abandoned"), Payload);
+	if (!bPlayerWatered)
+	{
+		return false;
+	}
+
+	UE_LOG(LogTemp, Log, TEXT("[ResearchMode] player watered %s; thanking the player."), *Plan.UnfinishedWaterPlantID);
+	FString SkipReason;
+	if (StartResearchThanksPerformance(Plant, SkipReason))
+	{
+		return true;
+	}
+	// Busy (service flow, a queue already running, ...): never force the performance in, only say the line.
+	UE_LOG(LogTemp, Log, TEXT("[ResearchMode] thanks performance skipped (%s); speaking the line only."), *SkipReason);
+	SpeakAutonomyLine(ResearchModeThanksForWateringLine);
+	return false;
+}
+
+bool UNPCAutonomyComponent::StartResearchThanksPerformance(const AWaterablePlantActor* Plant, FString& OutSkipReason)
+{
+	OutSkipReason.Reset();
+	UWorld* World = GetWorld();
+	if (!IsResearchModeEnabled())
+	{
+		OutSkipReason = TEXT("research_mode_off");
+	}
+	else if (!World || !MaidNPCActor || !ActionQueueComponent)
+	{
+		OutSkipReason = TEXT("missing_components");
+	}
+	else if (!ServiceManager || !IsServiceStateAutonomyAllowed(ServiceManager->CurrentState))
+	{
+		OutSkipReason = FString::Printf(TEXT("service_busy:%s"), *GetServiceStateName());
+	}
+	else if (ActionQueueComponent->IsBusyForAutonomy())
+	{
+		OutSkipReason = TEXT("action_queue_busy");
+	}
+	else if (bActivityRunning || ActivePlan.Status != ENPCAutonomyPlanStatus::None)
+	{
+		OutSkipReason = TEXT("activity_running");
+	}
+	if (!OutSkipReason.IsEmpty())
+	{
+		return false;
+	}
+
+	// 1. Whom to face: the player when close enough, otherwise the plant that was watered.
+	AActor* PlayerActor = ServiceManager->CurrentPlayerActor;
+	if (!PlayerActor)
+	{
+		PlayerActor = UGameplayStatics::GetPlayerPawn(World, 0);
+	}
+	const bool bFacePlayer = PlayerActor
+		&& FVector::Dist2D(PlayerActor->GetActorLocation(), MaidNPCActor->GetActorLocation()) <= ResearchThanksFacePlayerMaxDistance;
+	const TCHAR* FaceTarget = TEXT("none");
+	if (!bFacePlayer && Plant)
+	{
+		FVector ToPlant = Plant->GetActorLocation() - MaidNPCActor->GetActorLocation();
+		ToPlant.Z = 0.0f;
+		if (!ToPlant.IsNearlyZero())
+		{
+			MaidNPCActor->SetActorRotation(FRotator(0.0f, ToPlant.Rotation().Yaw, 0.0f));
+			FaceTarget = TEXT("plant");
+		}
+	}
+
+	// 2. Thanks gesture from existing assets (greeting montage); missing or incompatible asset -> no gesture.
+	float GestureSeconds = 0.0f;
+	FString GestureName = TEXT("none");
+	if (UAnimMontage* Montage = ResearchThanksGestureMontage.LoadSynchronous())
+	{
+		TArray<USkeletalMeshComponent*> MeshComponents;
+		MaidNPCActor->GetComponents<USkeletalMeshComponent>(MeshComponents);
+		const USkeleton* MontageSkeleton = Montage->GetSkeleton();
+		for (USkeletalMeshComponent* Mesh : MeshComponents)
+		{
+			const USkeletalMesh* MeshAsset = Mesh ? Mesh->GetSkeletalMeshAsset() : nullptr;
+			UAnimInstance* AnimInstance = Mesh ? Mesh->GetAnimInstance() : nullptr;
+			if (!AnimInstance || !MeshAsset || (MontageSkeleton && MeshAsset->GetSkeleton() != MontageSkeleton))
+			{
+				continue;
+			}
+			const float PlayedLength = AnimInstance->Montage_Play(Montage, 1.0f);
+			if (PlayedLength > 0.0f)
+			{
+				GestureSeconds = PlayedLength;
+				GestureName = Montage->GetName();
+			}
+			break;
+		}
+	}
+
+	// 3. Hold in place through the existing action queue: face the player, then wait. While the queue runs,
+	// CanRunAutonomy() is false, so no plan, resume or ambient step starts. A customer command that takes over the
+	// queue simply clears it, so the hold can never get stuck.
+	const float HoldSeconds = FMath::Max(ResearchThanksHoldSeconds, GestureSeconds + 0.3f);
+	if (bFacePlayer)
+	{
+		ActionQueueComponent->EnqueueFacePlayer();
+		FaceTarget = TEXT("player");
+	}
+	ActionQueueComponent->EnqueueWait(HoldSeconds);
+	ActionQueueComponent->StartActionQueue();
+
+	// 4. Smile and speak the fixed line while the gesture plays.
+	ApplyExpressionMorphs(TEXT("smile"), false, HoldSeconds + 1.0f);
+	SpeakAutonomyLine(ResearchModeThanksForWateringLine);
+
+	UE_LOG(
+		LogTemp,
+		Log,
+		TEXT("[ResearchMode] thanks performance started. face=%s gesture=%s gesture_s=%.2f hold_s=%.2f"),
+		FaceTarget,
+		*GestureName,
+		GestureSeconds,
+		HoldSeconds);
+	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+	Payload->SetStringField(TEXT("face"), FaceTarget);
+	Payload->SetStringField(TEXT("gesture"), GestureName);
+	Payload->SetNumberField(TEXT("hold_seconds"), HoldSeconds);
+	RecordResearchEvent(TEXT("research_mode_thanks_performance"), Payload);
+
+	FTimerHandle EndLogHandle;
+	World->GetTimerManager().SetTimer(
+		EndLogHandle,
+		FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			UE_LOG(
+				LogTemp,
+				Log,
+				TEXT("[ResearchMode] thanks performance hold ended. queue_busy=%d (1 = something else took over the queue)"),
+				ActionQueueComponent && ActionQueueComponent->IsBusyForAutonomy() ? 1 : 0);
+		}),
+		HoldSeconds + 0.1f,
+		false);
+	return true;
+}
+
+bool UNPCAutonomyComponent::TryResumeSuspendedPlanWithoutResearchJudgment()
+{
+	// D-014 control condition. No concern score, no keep threshold, no rival competition, and no goal re-check:
+	// the most recently suspended plan is resumed exactly as it was. Physical/service gates (service state, the
+	// customer not having released her, a missing plant, a plant reserved by someone else) still apply, since local
+	// code always owns feasibility (D-003); those are not part of the research judgment being compared.
+	TGuardValue<bool> IgnoreWaterNeed(bIgnoreWaterNeedForResume, true);
+	for (int32 Index = SuspendedPlans.Num() - 1; Index >= 0; --Index)
+	{
+		const FNPCSuspendedPlan Candidate = SuspendedPlans[Index];
+		FString GateReason;
+		const ENPCPlanGate Gate = EvaluateSuspendedPlanGate(Candidate, GateReason, false);
+		if (Gate == ENPCPlanGate::Invalid)
+		{
+			AbandonSuspendedPlan(Index, FString::Printf(TEXT("research_off_infeasible:%s"), *GateReason));
+			continue;
+		}
+		if (Gate != ENPCPlanGate::Ready)
+		{
+			// Blocked / steps broken: the newest plan waits; older plans do not jump the queue.
+			return false;
+		}
+
+		bool bStaleWaterTarget = false;
+		if (!Candidate.UnfinishedWaterPlantID.IsEmpty())
+		{
+			FString WaterReason;
+			bStaleWaterTarget = !ValidateWaterStepForResume(Candidate.UnfinishedWaterPlantID, WaterReason, false)
+				&& WaterReason.Equals(TEXT("target_no_longer_needs_water"), ESearchCase::IgnoreCase);
+		}
+		SuspendedPlans[Index].LastGate = ENPCPlanGate::Ready;
+		SuspendedPlans[Index].LastGateReason = bStaleWaterTarget
+			? TEXT("research_off_goal_not_checked")
+			: TEXT("research_off_resume_latest");
+		SetResearchModeNote(bStaleWaterTarget
+			? FString::Printf(TEXT("研究モード OFF: 目標を確認せず保留計画を再開（%s はもう水やり不要）"), *Candidate.UnfinishedWaterPlantID)
+			: FString(TEXT("研究モード OFF: 直前の保留計画をそのまま再開")));
+		TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
+		Payload->SetNumberField(TEXT("plan_id"), Candidate.PlanID);
+		Payload->SetStringField(TEXT("goal"), Candidate.Plan.Goal);
+		Payload->SetBoolField(TEXT("stale_water_target"), bStaleWaterTarget);
+		RecordResearchEvent(TEXT("research_off_resume"), Payload);
+		UE_LOG(
+			LogTemp,
+			Log,
+			TEXT("[ResearchMode] OFF resume. plan_id=%d goal=%s plant=%s staleTarget=%d"),
+			Candidate.PlanID,
+			*Candidate.Plan.Goal,
+			*Candidate.UnfinishedWaterPlantID,
+			bStaleWaterTarget ? 1 : 0);
+
+		// The forced plant makes the binding take the recorded plant even though it no longer needs water.
+		TGuardValue<FString> ForcedPlant(ForcedWaterPlantID, Candidate.UnfinishedWaterPlantID);
+		FString ResumeFailure;
+		return ResumeSuspendedPlanByID(Candidate.PlanID, TEXT("research_off_resume_latest"), ResumeFailure);
+	}
+	return false;
 }
 
 bool UNPCAutonomyComponent::HasReleasedSuspendedPlan() const
@@ -3756,7 +4488,7 @@ AWaterablePlantActor* UNPCAutonomyComponent::BindWaterTarget(const FNPCAutonomyA
 		if (bForced)
 		{
 			Chosen = Plant;
-			ChosenWhy = TEXT("forced_by_console");
+			ChosenWhy = bIgnoreWaterNeedForResume ? TEXT("research_off_resume_without_goal_check") : TEXT("forced_by_console");
 			break;
 		}
 		if (!Plant->NeedsWater())
@@ -4274,12 +5006,16 @@ bool UNPCAutonomyComponent::IsActivityAvailable(const FNPCAutonomyActivityDefini
 		}
 	}
 
-	if (!Activity.RequiredWorldStateTag.IsNone() && !GetWorldStateTag(Activity.RequiredWorldStateTag))
+	if (!Activity.RequiredWorldStateTag.IsNone() && !GetWorldStateTag(Activity.RequiredWorldStateTag)
+		&& !(bIgnoreWaterNeedForResume && IsWaterActivity(Activity)))
 	{
 		return false;
 	}
 
-	if (!Activity.TargetSceneTag.TrimStartAndEnd().IsEmpty() && !HasSceneTargetTag(Activity.TargetSceneTag))
+	// Plant scene targets are only "available" while they need water; the OFF-mode stale resume is bound to its
+	// recorded plant by ID instead (BindWaterTarget + "id:" move), so that filter does not apply to it.
+	if (!Activity.TargetSceneTag.TrimStartAndEnd().IsEmpty() && !HasSceneTargetTag(Activity.TargetSceneTag)
+		&& !(bIgnoreWaterNeedForResume && IsWaterActivity(Activity)))
 	{
 		return false;
 	}
@@ -6449,6 +7185,26 @@ void UNPCAutonomyComponent::AdvanceOrFinishPlan()
 		SwitchExperimentToCustomer(true);
 		return;
 	}
+	if (bCustomerActionDeferred
+		&& ActivePlanID == DeferredCustomerPlanID
+		&& ActivePlan.CurrentStepIndex == DeferredCustomerStepIndex + 1)
+	{
+		// D-012: the deferred step is done. Park the remaining steps (or finish the plan), then serve the customer.
+		ActivePlan.InterruptedStepProgress = 0.0f;
+		ActivePlan.InterruptedWaterStartMoisture = -1.0f;
+		if (ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
+		{
+			SuspendOrDiscardPlan(TEXT("customer_deferral_step_boundary"));
+		}
+		else
+		{
+			RecordPlanEvent(TEXT("plan_completed"), TEXT("customer_deferral_last_step"));
+			ClearActivePlan(TEXT("completed"));
+		}
+		ScheduleNextDecision(DelayAfterPlayerInteractionSeconds);
+		FlushDeferredCustomerAction(TEXT("step_completed"));
+		return;
+	}
 	ActivePlan.InterruptedStepProgress = 0.0f;
 	ActivePlan.InterruptedWaterStartMoisture = -1.0f;
 	if (ActivePlan.Steps.IsValidIndex(ActivePlan.CurrentStepIndex))
@@ -6509,6 +7265,18 @@ void UNPCAutonomyComponent::ClearActivePlan(const FString& Reason)
 		&& PlanPoolExperimentInjectedPlanIDs.Contains(ActivePlanID))
 	{
 		PlanPoolExperimentCompletedGoals.Add(ActivePlanID, ActivePlan.Goal);
+	}
+	// D-013: the customer's tidy task has no collect_tableware step, the only one that clears this tag. Without this she
+	// believes the area is still untidy and plans the same work again. A served table keeps it: dishes may be waiting.
+	const FName TidyTag(TEXT("dining_area_needs_tidy"));
+	if (Reason == TEXT("completed")
+		&& ActivePlan.Trigger.StartsWith(TEXT("player_task_request:"))
+		&& ActivePlan.Steps.Contains(TEXT("tidy_table_area"))
+		&& GetWorldStateTag(TidyTag)
+		&& (!ServiceManager || ServiceManager->CurrentState != ECafeServiceState::Served))
+	{
+		WorldStateTags.Add(TidyTag, false);
+		UE_LOG(LogTemp, Log, TEXT("[PlayerTask] requested tidying done; dining_area_needs_tidy cleared."));
 	}
 	if (UWorld* World = GetWorld())
 	{
@@ -8062,6 +8830,31 @@ void UNPCAutonomyComponent::HandleEmbodiedResponseRequested(const FNPCEmbodiedRe
 		&& (Policy == TEXT("soft_pause") || Policy == TEXT("stop") || Policy == TEXT("transition")))
 	{
 		Policy = TEXT("continue");
+	}
+	// D-012: when the local step-switch score prefers finishing the current task step, keep working through the
+	// reply instead of stopping, so a customer action in the same reply can be held until the step boundary.
+	// Prop and gesture conflicts below may still force a transition.
+	if (bPreservedActivityStillRunning && Policy != TEXT("continue") && !Signal.bEnabled
+		&& SwitchJudgmentState.ResolvedFrame == GFrameCounter && SwitchJudgmentState.Source == TEXT("no_request"))
+	{
+		// D-015: no action was requested and "stop" is only the template default of an unused embodied_response.
+		UE_LOG(LogTemp, Log, TEXT("[SwitchJudgment] default policy %s ignored: nothing was requested, she keeps working."), *Policy);
+		Policy = TEXT("continue");
+	}
+	if (bPreservedActivityStillRunning && Policy != TEXT("continue"))
+	{
+		float FinishRemaining = -1.0f;
+		if (ShouldFinishCurrentStepFirst(TEXT("embodied_policy"), FinishRemaining))
+		{
+			UE_LOG(
+				LogTemp,
+				Log,
+				TEXT("[CustomerDeferral] embodied policy %s -> continue; finishing %s first (%.2fs left)."),
+				*Policy,
+				*PreservedActivityID,
+				FinishRemaining);
+			Policy = TEXT("continue");
+		}
 	}
 
 	const FString PropIntent = Signal.PropIntent.TrimStartAndEnd().ToLower();

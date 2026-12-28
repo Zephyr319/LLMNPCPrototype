@@ -18,6 +18,7 @@ class UNPCEmotionComponent;
 class UNPCMemoryComponent;
 class UNPCResearchLoggerComponent;
 class UAnimSequenceBase;
+class UAnimMontage;
 class AWaterablePlantActor;
 struct FCafeWorldSnapshot;
 
@@ -170,6 +171,23 @@ struct FNPCPlanArbitrationRequest
 
 // One arbitrated step-switch run (experiment only; NPCAutonomyStepSwitchExperiment.cpp). Bookkeeping and logging only:
 // the plan, queue and pool remain the single execution state. At most one decision request per run.
+// D-015: one "when to switch" judgment in normal play, bound to the step that was running when the player spoke.
+struct FNPCSwitchJudgmentState
+{
+	bool bPending = false;
+	bool bFrozeWork = false;
+	bool bLocalFinishFirst = false; // Fixed-weight local result; also the fallback for an invalid model reply.
+	bool bFinishFirst = false;
+	FString Mode, ActivityID, OldBreakdown, Source, Urgency, Reason;
+	int32 PlanID = 0;
+	int32 StepIndex = -1;
+	float Remaining = -1.0f;
+	float OldScore = 0.0f;
+	float CustomerScore = 0.0f;
+	double StartedRealTime = 0.0;
+	uint64 ResolvedFrame = 0;
+};
+
 struct FNPCStepSwitchArbitration
 {
 	// local | llm | hybrid. Empty = legacy forced / local_score command.
@@ -706,6 +724,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Embodied Response")
 	TSoftObjectPtr<UAnimSequenceBase> ShushGestureAnimation;
 
+	// D-014 research mode ON: gesture played when she thanks the player for watering (existing greeting montage).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Research Mode")
+	TSoftObjectPtr<UAnimMontage> ResearchThanksGestureMontage;
+
+	// Minimum time she stays in place for the thanks before autonomy may start the next step.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Research Mode", meta = (ClampMin = "0.5", ClampMax = "10.0"))
+	float ResearchThanksHoldSeconds;
+
+	// Face the player only when they are this close (cm); otherwise face the watered plant.
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Research Mode", meta = (ClampMin = "100.0"))
+	float ResearchThanksFacePlayerMaxDistance;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NPC Autonomy|Embodied Response|Startle")
 	bool bEnablePlayerSpeechStartle;
 
@@ -1126,6 +1156,38 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "NPC Autonomy")
 	void NotifyPlayerInteraction();
 
+	// Normal-play customer deferral (D-012). Called by the LLM client just before it dispatches a customer
+	// action. Uses the step-switch local score (old plan with G(t) vs a not-started medium customer task);
+	// when finishing the current step wins, the action is held until that step ends. Returns true if held.
+	bool TryDeferCustomerActionUntilStepBoundary(
+		const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity);
+	// Drops a held customer action (a newer player request replaces it).
+	void CancelDeferredCustomerAction(const FString& Reason);
+	bool HasDeferredCustomerAction() const { return bCustomerActionDeferred; }
+
+	// D-013: a task the customer explicitly asked for (water_plant | tidy_area) becomes the active plan.
+	// Returns false with a machine-readable reason when local state makes it impossible.
+	bool RequestPlayerTask(const FString& TaskName, FString& OutRejection, bool bResearchDemo = false);
+
+	// Demo comparison switch (D-014, console Cafe.ResearchMode, F9). ON (default) = this study's two judgments
+	// (finish-this-step deferral D-012, plan-pool target gate D-009). OFF = control: customer always first, and a
+	// suspended plan is resumed as it was without re-checking its goal. Experiments are never affected.
+	static bool IsResearchModeEnabled();
+	static void SetResearchModeEnabled(bool bEnabled);
+	// D-015 (console Cafe.JudgmentMode demo|A|B|C|D|E): who decides when to switch. Called by the LLM client.
+	// Begin freezes the current step and returns extra prompt text (empty = no judgment for this request).
+	FString BeginSwitchJudgment(const FString& PlayerMessage);
+	void ResolveSwitchJudgment(const FString& JudgmentJson, bool bReplyHasAction);
+	void AbandonSwitchJudgment(const FString& Reason);
+	bool IsSwitchJudgmentPending() const { return SwitchJudgmentState.bPending; }
+	static FString GetSwitchJudgmentModeName();
+	// Demo helper: a self-initiated one-step watering plan on PlantID (empty = normal plant choice).
+	bool StartResearchDemoWatering(const FString& PlantID, FString& OutRejection);
+	// On-screen status for the research-mode badge: current task step + remaining seconds, and the latest
+	// judgment note (empty when stale).
+	FString GetResearchModeStepStatus() const;
+	FString GetResearchModeRecentNote() const;
+
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "NPC Autonomy")
 	bool IsAutonomyActivityRunning() const;
 
@@ -1310,6 +1372,22 @@ private:
 		bool& bOutHasPreference) const;
 	void ReturnPlanToPoolAfterResumeFailure(FNPCSuspendedPlan FailedPlan, const FString& FailureReason);
 	bool TryResumeBestSuspendedPlan();
+	// D-014 research mode OFF: resume the most recent suspended plan as it was (no concern score, no goal re-check).
+	bool TryResumeSuspendedPlanWithoutResearchJudgment();
+	// True only in normal play (no step-switch / plan-pool experiment running).
+	bool IsNormalPlayForResearchMode() const;
+	void SetResearchModeNote(const FString& Note);
+	// D-014: when the research gate abandons a watering plan because the player watered that plant, say thanks.
+	// Returns true when a thanks performance (stop, face, gesture, line, short hold) was started.
+	bool MaybeThankPlayerForWatering(const FNPCSuspendedPlan& Plan, const FString& GateReason);
+	// Stop, face the player (or the plant), play the thanks gesture and smile, speak the line, then hold through the
+	// action queue so no new autonomy step starts until it ends. Returns false (caller only speaks) when she is busy.
+	bool StartResearchThanksPerformance(const AWaterablePlantActor* Plant, FString& OutSkipReason);
+	// Set only while the OFF-mode resume evaluates / starts a stale watering plan: lets the water step pass the
+	// "needs water" world-state, target and binding checks.
+	bool bIgnoreWaterNeedForResume = false;
+	FString ResearchModeNote;
+	double ResearchModeNoteWorldTime = -1.0;
 	// Shared local resolver: ComputePlanPoolLocalDecision is read-only (used by the resume path and by the
 	// experiment dry-run); ApplyPlanPoolLocalDecision executes one computed decision through the production path.
 	void ComputePlanPoolLocalDecision(FNPCPlanPoolLocalDecision& OutDecision) const;
@@ -1661,6 +1739,26 @@ private:
 	void HandleEmbodiedResponseRequested(const FNPCEmbodiedResponseSignal& Signal);
 	void HandleInteractiveReplyFinished();
 	void ResumePausedActivityAfterInteraction();
+	bool ShouldFinishCurrentStepFirst(const FString& RequestKind, float& OutRemaining);
+	bool IsCurrentStepDeferrable() const;
+	static float GetDeferralNeutralSeconds();
+	bool IsSwitchJudgmentBoundToCurrentStep() const;
+	bool TryUseSwitchJudgment(const FString& RequestKind, bool& bOutFinishFirst, float& OutRemaining);
+	void ReleaseSwitchJudgmentFreeze();
+	void HandleSwitchJudgmentTimeout();
+	FNPCSwitchJudgmentState SwitchJudgmentState;
+	float SwitchJudgmentExpectedLatency = 5.0f; // Running average of the reply time, seconds.
+	FTimerHandle SwitchJudgmentTimeoutHandle;
+	void FlushDeferredCustomerAction(const FString& Reason);
+	void HandleDeferredCustomerActionTimeout();
+	bool bCustomerActionDeferred = false;
+	FString DeferredCustomerActionType;
+	FString DeferredCustomerActionTiming;
+	FString DeferredCustomerActionItem;
+	int32 DeferredCustomerActionQuantity = 0;
+	int32 DeferredCustomerPlanID = 0;
+	int32 DeferredCustomerStepIndex = -1;
+	FTimerHandle DeferredCustomerTimeoutHandle;
 	void StopInteractiveFacingPlayer();
 	bool CanPreserveActivityForEmbodiedResponse() const;
 	void PreparePlayerSpeechStartle();

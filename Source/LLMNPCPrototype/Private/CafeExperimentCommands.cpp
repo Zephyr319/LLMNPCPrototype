@@ -4,12 +4,16 @@
 // condition and inject player text through the normal dialogue path; they hold no state of their own.
 
 #include "CoreMinimal.h"
+#include "CafeServiceManagerActor.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
+#include "GameFramework/Actor.h"
+#include "NPCActionQueueComponent.h"
 #include "NPCAutonomyComponent.h"
 #include "NPCDialogueUIControllerComponent.h"
 #include "NPCResearchLoggerComponent.h"
+#include "TimerManager.h"
 #include "UObject/UObjectIterator.h"
 
 namespace
@@ -160,6 +164,92 @@ static FAutoConsoleCommandWithWorldAndArgs GCafeSayCommand(
 		}
 		PrintExperimentLine(FString::Printf(TEXT("say: %s"), *Text));
 		Controller->SubmitPlayerMessage(Text);
+	}));
+
+// One-line judgment-1 check: set the mode, start watering and send the utterance when the chosen work time is left.
+static FTimerHandle GCafeDemoAskTimer;
+
+static FAutoConsoleCommandWithWorldAndArgs GCafeDemoAskCommand(
+	TEXT("Cafe.Demo.Ask"),
+	TEXT("Cafe.Demo.Ask <demo|A|B|C|D|E> [seconds left=10] [PlantID=Plant_01] [utterance] : start a real watering plan and send the "
+		"utterance through the Send-button path when that much watering is left. About one API request."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		static const TArray<FString> Modes = { TEXT("demo"), TEXT("a"), TEXT("b"), TEXT("c"), TEXT("d"), TEXT("e") };
+		if (Args.Num() < 1 || !Modes.Contains(Args[0].ToLower()) || (Args.Num() > 1 && !Args[1].IsNumeric()))
+		{
+			PrintExperimentLine(TEXT("usage: Cafe.Demo.Ask <demo|A|B|C|D|E> [seconds left=10] [PlantID=Plant_01] [utterance]"));
+			return;
+		}
+		// The queue lives on the maid actor; the autonomy component lives on the service manager.
+		const ACafeServiceManagerActor* Service = ACafeServiceManagerActor::FindForWorld(World);
+		UNPCActionQueueComponent* Queue = Service && Service->MaidNPCActor
+			? Service->MaidNPCActor->FindComponentByClass<UNPCActionQueueComponent>() : nullptr;
+		UNPCDialogueUIControllerComponent* Dialogue = FindDialogueController(World);
+		IConsoleVariable* ModeVariable = IConsoleManager::Get().FindConsoleVariable(TEXT("Cafe.JudgmentMode"));
+		if (!World || !Queue || !Dialogue || !ModeVariable)
+		{
+			PrintExperimentLine(FString::Printf(TEXT("Demo.Ask: not started. service=%d queue=%d dialogue=%d mode=%d"),
+				Service ? 1 : 0, Queue ? 1 : 0, Dialogue ? 1 : 0, ModeVariable ? 1 : 0));
+			return;
+		}
+		const float SecondsLeft = Args.Num() > 1 ? FMath::Clamp(FCString::Atof(*Args[1]), 0.5f, 60.0f) : 10.0f;
+		const FString PlantID = Args.Num() > 2 ? Args[2] : FString(TEXT("Plant_01"));
+		FString Utterance;
+		for (int32 Index = 3; Index < Args.Num(); ++Index)
+		{
+			Utterance += (Utterance.IsEmpty() ? TEXT("") : TEXT(" ")) + Args[Index];
+		}
+		if (Utterance.IsEmpty())
+		{
+			// "Teeburu wo katazukete kudasai" (please tidy the table).
+			Utterance = TEXT("\u30C6\u30FC\u30D6\u30EB\u3092\u7247\u4ED8\u3051\u3066\u304F\u3060\u3055\u3044");
+		}
+
+		World->GetTimerManager().ClearTimer(GCafeDemoAskTimer);
+		ModeVariable->Set(*Args[0], ECVF_SetByConsole);
+		if (GEngine)
+		{
+			GEngine->Exec(World, *FString::Printf(TEXT("Cafe.Demo.Water %s 40"), *PlantID));
+		}
+		if (!UNPCAutonomyComponent::IsResearchModeEnabled())
+		{
+			PrintExperimentLine(TEXT("Demo.Ask: research mode is OFF, so no judgment will be made (F9 to turn it on)"));
+		}
+		PrintExperimentLine(FString::Printf(TEXT("Demo.Ask: mode %s, will speak with %.1f s of watering left"), *Args[0], SecondsLeft));
+
+		const double Deadline = World->GetTimeSeconds() + 45.0;
+		const TWeakObjectPtr<UWorld> WeakWorld(World);
+		const TWeakObjectPtr<UNPCActionQueueComponent> WeakQueue(Queue);
+		const TWeakObjectPtr<UNPCDialogueUIControllerComponent> WeakDialogue(Dialogue);
+		World->GetTimerManager().SetTimer(GCafeDemoAskTimer, FTimerDelegate::CreateLambda(
+			[WeakWorld, WeakQueue, WeakDialogue, SecondsLeft, Deadline, Utterance]()
+			{
+				UWorld* TimerWorld = WeakWorld.Get();
+				if (!TimerWorld)
+				{
+					return;
+				}
+				// Negative while she is still walking to the plant.
+				const float Remaining = WeakQueue.IsValid() ? WeakQueue->GetWorkSecondsRemaining(true) : -1.0f;
+				const bool bSpeak = Remaining >= 0.0f && Remaining <= SecondsLeft && WeakDialogue.IsValid();
+				const bool bGiveUp = !WeakQueue.IsValid() || !WeakDialogue.IsValid() || TimerWorld->GetTimeSeconds() > Deadline;
+				if (!bSpeak && !bGiveUp)
+				{
+					return;
+				}
+				// Copy before clearing: clearing the timer destroys this lambda and its captures.
+				const FString Text = Utterance;
+				UNPCDialogueUIControllerComponent* Target = WeakDialogue.Get();
+				TimerWorld->GetTimerManager().ClearTimer(GCafeDemoAskTimer);
+				if (!bSpeak)
+				{
+					PrintExperimentLine(TEXT("Demo.Ask: watering never reached that point; nothing was said"));
+					return;
+				}
+				PrintExperimentLine(FString::Printf(TEXT("Demo.Ask: said with %.2f s left: %s"), Remaining, *Text));
+				Target->SubmitPlayerMessage(Text);
+			}), 0.05f, true);
 	}));
 
 // --- Plan-pool experiment scenarios (research only). The commands hold no state: they find the autonomy

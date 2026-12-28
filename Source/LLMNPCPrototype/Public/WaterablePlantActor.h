@@ -132,7 +132,7 @@ public:
 	float NeedsWaterClearMoisture;
 
 	// When true, BeginPlay replaces the placed WaterNeed with a deterministic per-plant staggered value
-	// (moisture 69..100) so the plants do not all cross the threshold at the same moment.
+	// (moisture 35..49) so the plants start below 50 but at different levels.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Waterable Plant|Moisture")
 	bool bRandomizeInitialMoisture;
 
@@ -223,6 +223,10 @@ public:
 
 	void StopPlayerWatering(const TCHAR* Reason);
 
+	// World time of the last moisture the player added (-1 = never). Used to tell that the player, not the NPC,
+	// finished a watering the NPC had to suspend (D-014 demo line).
+	double GetLastPlayerWateringWorldTime() const { return LastPlayerWateringWorldTime; }
+
 	// --- Reservation (one waterer at a time). Released on every NPC exit path. ---
 	bool IsReserved() const;
 	bool TryReserve(AActor* Waterer);
@@ -252,6 +256,7 @@ private:
 	bool bPlayerWatering = false;
 	double PlayerWateringStartedAt = 0.0;
 	float PlayerWateringStartMoisture = 0.0f;
+	double LastPlayerWateringWorldTime = -1.0;
 
 	float LastBarMoisture = -1000.0f;
 	double BarWateringHighlightUntil = 0.0;

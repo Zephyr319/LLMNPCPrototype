@@ -13,9 +13,14 @@
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Misc/CommandLine.h"
+#include "NPCAutonomyComponent.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/SLeafWidget.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "InputCoreTypes.h"
@@ -237,6 +242,7 @@ void UCafePanelSubsystem::Deinitialize()
 		PlanPanel = nullptr;
 	}
 	bPlanPanelVisible = false;
+	RemoveResearchModeBadge();
 	Super::Deinitialize();
 }
 
@@ -286,9 +292,136 @@ void UCafePanelSubsystem::BindHotkeys(APlayerController* Controller)
 	// Consume the key: in the editor, P is "Show Navigation" (the green layer); if the game does not consume it,
 	// the editor toggles the navmesh overlay as well.
 	PlanBinding.bConsumeInput = true;
+	FInputKeyBinding& ResearchBinding = Controller->InputComponent->BindKey(EKeys::F9, IE_Pressed, this, &UCafePanelSubsystem::ToggleResearchMode);
+	ResearchBinding.bConsumeInput = true;
+	AddResearchModeBadge();
 	BoundController = Controller;
 	ApplyStreamCursor(GetWorld() ? GetWorld()->GetGameViewport() : nullptr);
-	UE_LOG(LogTemp, Log, TEXT("[CafePanels] Hotkeys bound on %s (P = plans, F10 = pause, N = cursor)."), *Controller->GetName());
+	UE_LOG(LogTemp, Log, TEXT("[CafePanels] Hotkeys bound on %s (P = plans, F10 = pause, N = cursor, F9 = research mode)."), *Controller->GetName());
+}
+
+void UCafePanelSubsystem::ToggleResearchMode()
+{
+	if (bRestarting)
+	{
+		return;
+	}
+	UNPCAutonomyComponent::SetResearchModeEnabled(!UNPCAutonomyComponent::IsResearchModeEnabled());
+}
+
+void UCafePanelSubsystem::AddResearchModeBadge()
+{
+	UGameViewportClient* Viewport = GetWorld() ? GetWorld()->GetGameViewport() : nullptr;
+	if (!Viewport || (ResearchModeBadge.IsValid() && ResearchModeBadgeViewport.Get() == Viewport))
+	{
+		return;
+	}
+	RemoveResearchModeBadge();
+
+	// Display only (never takes the mouse or keyboard). Text is pulled every frame from the CVar and the autonomy
+	// component, so console, F9 and the pause-menu button all show up immediately.
+	auto IsOn = []() { return UNPCAutonomyComponent::IsResearchModeEnabled(); };
+	auto StepLine = []()
+	{
+		const UNPCAutonomyComponent* Autonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+		return Autonomy ? Autonomy->GetResearchModeStepStatus() : FString();
+	};
+	auto NoteLine = []()
+	{
+		const UNPCAutonomyComponent* Autonomy = UNPCAutonomyComponent::GetPrimaryAutonomyComponent();
+		return Autonomy ? Autonomy->GetResearchModeRecentNote() : FString();
+	};
+
+	ResearchModeBadge = SNew(SBox)
+		.HAlign(HAlign_Left)
+		.VAlign(VAlign_Top)
+		.Padding(FMargin(16.0f, 14.0f))
+		.Visibility(EVisibility::HitTestInvisible)
+		[
+			SNew(SBox)
+			.MaxDesiredWidth(620.0f)
+			[
+				SNew(SBorder)
+				.BorderImage(FCoreStyle::Get().GetBrush("GenericWhiteBox"))
+				.BorderBackgroundColor_Lambda([IsOn]()
+				{
+					return FSlateColor(IsOn() ? FLinearColor(0.02f, 0.16f, 0.06f, 0.82f) : FLinearColor(0.22f, 0.08f, 0.02f, 0.82f));
+				})
+				.Padding(FMargin(14.0f, 8.0f))
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Bold", 22))
+						.ColorAndOpacity_Lambda([IsOn]()
+						{
+							return FSlateColor(IsOn() ? FLinearColor(0.45f, 1.0f, 0.55f) : FLinearColor(1.0f, 0.66f, 0.25f));
+						})
+						.Text_Lambda([IsOn]()
+						{
+							return FText::FromString(IsOn() ? TEXT("研究モード: ON") : TEXT("研究モード: OFF（対照）"));
+						})
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 0.0f)
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Regular", 13))
+						.ColorAndOpacity(FSlateColor(FLinearColor(0.92f, 0.92f, 0.92f)))
+						.AutoWrapText(true)
+						.Text_Lambda([IsOn]()
+						{
+							return FText::FromString(IsOn()
+								? TEXT("判断1 いつ切り替えるか ／ 判断2 残りの計画をどう扱うか：有効")
+								: TEXT("判断なし：顧客の指示を常に即優先 ／ 保留計画は目標を確認せずそのまま再開"));
+						})
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Regular", 13))
+						.ColorAndOpacity(FSlateColor(FLinearColor(0.75f, 0.85f, 1.0f)))
+						.AutoWrapText(true)
+						.Visibility_Lambda([StepLine]() { return StepLine().IsEmpty() ? EVisibility::Collapsed : EVisibility::HitTestInvisible; })
+						.Text_Lambda([StepLine]() { return FText::FromString(StepLine()); })
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
+						.ColorAndOpacity(FSlateColor(FLinearColor(1.0f, 0.93f, 0.45f)))
+						.AutoWrapText(true)
+						.Visibility_Lambda([NoteLine]() { return NoteLine().IsEmpty() ? EVisibility::Collapsed : EVisibility::HitTestInvisible; })
+						.Text_Lambda([NoteLine]() { return FText::FromString(NoteLine()); })
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Regular", 11))
+						.ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.7f, 0.7f)))
+						.Text(FText::FromString(TEXT("F9 / 一時停止メニュー / Cafe.ResearchMode 0|1 で切替")))
+					]
+				]
+			]
+		];
+	// Below the pause menu (2000) so the menu still covers it, above the plan panel (50).
+	Viewport->AddViewportWidgetContent(ResearchModeBadge.ToSharedRef(), 1000);
+	ResearchModeBadgeViewport = Viewport;
+	UE_LOG(LogTemp, Log, TEXT("[CafePanels] Research mode badge shown (mode=%s)."),
+		UNPCAutonomyComponent::IsResearchModeEnabled() ? TEXT("ON") : TEXT("OFF"));
+}
+
+void UCafePanelSubsystem::RemoveResearchModeBadge()
+{
+	if (ResearchModeBadge.IsValid())
+	{
+		if (UGameViewportClient* Viewport = ResearchModeBadgeViewport.Get())
+		{
+			Viewport->RemoveViewportWidgetContent(ResearchModeBadge.ToSharedRef());
+		}
+	}
+	ResearchModeBadge.Reset();
+	ResearchModeBadgeViewport.Reset();
 }
 
 void UCafePanelSubsystem::ToggleMouseCursor()

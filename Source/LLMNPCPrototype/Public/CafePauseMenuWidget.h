@@ -18,6 +18,7 @@ private:
 	FReply Pause();
 	FReply Resume();
 	FReply Restart();
+	FReply ToggleResearchMode();
 	FReply Quit();
 	enum class EConfirm : uint8 { None, Restart, Quit };
 	bool bMenuOpen = false;

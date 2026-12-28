@@ -97,3 +97,60 @@ hybrid additionally receives only `local_evidence` (scores, parts, local suggest
 compare evidence packs, not the score alone. Output is one step-level choice with strict enum/type validation.
 Same-context failures fall back to the local suggestion frozen at the pause; stale replies never execute.
 Status: implemented in code; build, offline injection and PIE not yet run.
+
+
+## D-012: Normal-Play Customer Deferral Reuses the Step-Switch Local Score (2026-11-30, user approved)
+
+In normal play, when an LLM strategy reply requests a customer action while Sumiha is still performing an ordinary
+queued task step of her active plan, local code scores "finish this step first" with the D-010 formula: the old plan
+with G(t) from the live remaining work time versus a not-started medium-commitment task with no finish credit;
+equality favors the customer, unknown remaining time never defers. If finishing wins, the action is held, a fixed
+line 「少々お待ちください。こちらを済ませたら、すぐに参ります。」 is queued after the reply (no extra LLM call), and at the
+step boundary the remaining steps are parked (or the plan completes) before the held action is dispatched. A timeout
+(remaining + 6 s) or any other interruption dispatches it; a newer player request or teardown drops it. Experiments
+(step-switch phase, non-regression plan-pool runs) are excluded; `Cafe.CustomerDeferral 0` disables it, and should be
+used for research runs that must match earlier behavior. LLM prompts, scores and the experiment code are unchanged.
+Events: `customer_deferral_scored|cancelled|dispatched`. Status: implemented in code; build and PIE not yet run.
+Amendment (2026-11-30, user approved): the same local score now also runs when the LLM embodied policy for a preserved
+task step arrives. If finishing wins, stop/transition/soft_pause becomes continue (local feasibility overrides the
+body policy, D-003), so the step survives until a customer action in that reply can be held. Prop/gesture conflicts
+can still force a transition.
+Amendment (2026-12-09, user requested for the demo): normal play uses a tunable zero point N for the finish convenience,
+`40*(N-t)/(N+t)`, CVar `Cafe.CustomerDeferral.NeutralSeconds` (default 6; 3 reproduces the D-010 value). Reason: with
+LLM reply latency (~6 s) and 12-17 s watering, the 3 s window was too narrow to show the difference. Step-switch and
+plan-pool experiments keep the frozen 3 s formula; their data and prompts are unaffected.
+
+## D-013: Customer-Requested Tasks via request_task (2026-11-30, user approved)
+
+The interactive strategy prompt gains one action, `request_task` with item `water_plant` or `tidy_area`, plus rules:
+accept an explicit watering request only when the new context field `plants_needing_water` is non-empty, accept an
+explicit tidy request outside State served (served keeps clean_table). Local code (`RequestPlayerTask`) validates and
+creates a medium-commitment plan (`water_flower`, or `inspect_table_area` + `tidy_table_area`; served -> existing
+customer-table cleanup), parking any unfinished plan. Rejections speak a fixed line. This changes the player-dialogue
+prompt; experiment prompts (D-009/D-011) are unchanged. Status: implemented in code; build and PIE not yet run.
+
+## D-014: Demo Research-Mode Switch (2026-12-01, requested for presentation comparison)
+
+`Cafe.ResearchMode` (default 1 = ON; F9, pause-menu button, or console) switches this study's two judgments for live
+comparison. ON = current normal play: judgment 1 is the D-012 finish-this-step deferral, judgment 2 is the plan-pool
+local gate (an already watered target is Invalid and abandoned); new: when that abandonment happens and the player
+added water after the plan was suspended, a fixed line thanks the player. OFF = control: no deferral (customer always
+first, cut the step now) and the pool resumes the most recently suspended plan as it was: no concern score, keep
+threshold, rival competition or goal re-check; for a stale watering plan the "needs water" world-state, scene-target,
+target-validity and binding filters are bypassed (recorded plant only), so she waters the full plant again (one loop).
+Service/physical gates (service state, player release, missing/reserved plant) still apply in OFF (D-003). Only normal
+play is affected: step-switch / plan-pool experiments and validation runs ignore the switch; scores, prompts and
+experiment code are unchanged. Lines are fixed text (no LLM), spoken only after the matching local decision.
+A top-left Slate badge (viewport content, so it appears in Pixel Streaming) shows mode, current step remaining time and
+the latest judgment note. Status: implemented and built 2026-12-01; PIE not yet run.
+
+## D-015: Judgment-Mode Switch for the LLM / Local Division of Labour (2026-12-28, user requested)
+
+`Cafe.JudgmentMode` selects who decides judgment 1 in normal play: demo (default, D-012 unchanged), A/B/C (LLM decides with
+dialogue / raw state / raw state + score), D (LLM sets the request weight, local score decides), E (fixed weight, local).
+She keeps working during the reply; the model is shown the work expected to be left when it arrives, local scoring uses the
+work really left (amended the same day after PIE: freezing looked like a hang; `Cafe.JudgmentFreeze 1` keeps it for controlled runs). All five
+use the same formula, zero point, reply-wording rule and fixed waiting line; the judgment is a field of the existing reply
+request. Comparisons: A-B value of state, B-C value of the score, E-D value of LLM-set weights, B-D who should decide
+(B-D also differs in what the LLM sees). Invalid output falls back to the fixed-weight result and is logged. Judgment 2 and
+the frozen D-009/D-011 experiments are unchanged. Status: built and unit-tested; PIE not yet run.

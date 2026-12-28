@@ -191,6 +191,9 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TTS")
     void SpeakDirectTextQueued(const FString& Text);
 
+    // Releases a customer action that the autonomy component held until the current work step ended.
+    void DispatchHeldCustomerAction(const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity);
+
     UFUNCTION(BlueprintCallable, Category = "LLM|Subtitle")
     void ShowSilentDisplayText(const FString& Text);
 
@@ -354,6 +357,7 @@ private:
     bool ShouldDeferGuideActionUntilReplyFinished(const FString& ActionType, const FString& ReplyText);
     void StoreDeferredStrategyAction(const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity, int32 RequestId);
     void DispatchDeferredStrategyActionIfReady();
+    void RouteStrategyAction(const FString& ActionType, const FString& Timing, const FString& Item, int32 Quantity, FString& OutPostReplyLine);
     void TryPlayNextQueuedSpeech();
     void PlaySpeechInternal(const FString& ReplyText, bool bQueuedServiceSpeech, bool bInterruptCurrent);
     void PlaySpeechAndDisplayInternal(

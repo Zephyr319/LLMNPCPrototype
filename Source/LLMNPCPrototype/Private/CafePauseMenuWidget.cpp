@@ -4,6 +4,7 @@
 #include "Engine/World.h"
 #include "InputCoreTypes.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "NPCAutonomyComponent.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
@@ -76,6 +77,19 @@ TSharedRef<SWidget> UCafePauseMenuWidget::RebuildWidget()
 					]
 					+ SVerticalBox::Slot().AutoHeight().Padding(0, 5)
 					[
+						// D-014 demo comparison switch (same as F9 / console Cafe.ResearchMode).
+						SNew(SButton).HAlign(HAlign_Center).ContentPadding(FMargin(20, 14))
+						.Visibility_Lambda([this]() { return Confirm == EConfirm::None ? EVisibility::Visible : EVisibility::Collapsed; })
+						.OnClicked_UObject(this, &UCafePauseMenuWidget::ToggleResearchMode)
+						[
+							SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 20))
+							.Text_Lambda([]() { return UNPCAutonomyComponent::IsResearchModeEnabled()
+								? LOCTEXT("ResearchOnToOff", "研究モード: ON → OFF に切替 (F9)")
+								: LOCTEXT("ResearchOffToOn", "研究モード: OFF → ON に切替 (F9)"); })
+						]
+					]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 5)
+					[
 						SNew(SButton).HAlign(HAlign_Center).ContentPadding(FMargin(20, 14))
 						.Visibility_Lambda([this]() { return Confirm == EConfirm::Quit ? EVisibility::Collapsed : EVisibility::Visible; })
 						.OnClicked_UObject(this, &UCafePauseMenuWidget::Restart)
@@ -119,6 +133,12 @@ FReply UCafePauseMenuWidget::Resume()
 	{
 		World->GetSubsystem<UCafePanelSubsystem>()->ResumeGame();
 	}
+	return FReply::Handled();
+}
+
+FReply UCafePauseMenuWidget::ToggleResearchMode()
+{
+	UNPCAutonomyComponent::SetResearchModeEnabled(!UNPCAutonomyComponent::IsResearchModeEnabled());
 	return FReply::Handled();
 }
 
